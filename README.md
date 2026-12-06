@@ -35,7 +35,28 @@ wsl.exe -d Ubuntu-22.04 -- make ps
 
 使用 JDK 17 和 Maven 运行 `make call-control` 可启动通话控制服务。多实例配置和接口验证步骤见 [通话控制服务使用指南](apps/call-control/README.md#本地启动)。
 
-使用 Python 3.11+ 和 `uv` 运行 `make voice-agent` 可启动实时语音对话代理。多供应商配置与本地调试步骤见 [实时语音对话代理使用指南](apps/voice-agent/README.md)。
+## 四端联调
+
+### 一键启动（单终端彩色聚合日志）
+
+确保 Docker Desktop 已运行且根目录 `.env` 已填好语音供应商密钥（如 `DASHSCOPE_API_KEY`），在仓库根目录直接执行：
+
+```powershell
+.\start.ps1
+```
+
+（若已配置 GNU Make，也可执行 `make all` 或 `wsl.exe -d Ubuntu-22.04 -- make all`。）
+
+该命令会自动拉起并等待 Docker 基础服务（LiveKit / MySQL / Redis）通过健康检查，随后在当前终端并行启动全部三个应用服务，以不同颜色前缀区分日志（青色 `[call-control]`、洋红 `[voice-agent]`、绿色 `[dialer-console]`），按一次 `Ctrl+C` 即可统一停止全部应用进程。
+
+### 分终端单独启动（按模块调试时使用）
+
+1. 在仓库根目录准备 `.env` 后运行 `make dev`，等待 LiveKit、MySQL 和 Redis 就绪。
+2. 在独立终端运行 `mvn -f apps/call-control/pom.xml spring-boot:run`。也可以用 `make call-control` 一次完成前两步。
+3. 在 `.env` 中配置语音与大模型供应商密钥（默认预设 `VOICE_AGENT_PROVIDER=dashscope` 仅需填写 `DASHSCOPE_API_KEY`），首次使用执行 `python -m uv sync --directory apps/voice-agent` 安装依赖后，在新终端运行 `make voice-agent`（或 `python -m uv run --directory apps/voice-agent voice-agent dev`）注册到 LiveKit 服务。多供应商切换详见 [实时语音对话代理使用指南](apps/voice-agent/README.md)。
+4. 使用 Node.js 22.12+，在根目录运行 `npm --prefix apps/dialer-console ci`。之后可运行 `make dialer-console`，也可用 `npm --prefix apps/dialer-console run dev` 直接启动。打开 `http://127.0.0.1:5173`，点击“模拟外呼”（可选自定义音色与话术）并允许使用麦克风。
+
+语音代理就绪后，可听到开场问候并看到字幕。完成三轮问答，再测试播报中途打断、静音和挂断。控制台的单独启动与错误排查见 [拨号与字幕控制台](apps/dialer-console/README.md)。
 
 ## 仓库结构
 

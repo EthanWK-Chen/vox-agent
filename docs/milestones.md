@@ -27,7 +27,7 @@
 
 ---
 
-### ⏳ Issue #4 `[dialer-console]` 开发极简网页拨号盘与实时字幕面板
-- **模块标签**：`mod:dialer-console` | **优先级**：`P0-blocker` | **建议分支**：`dialer-console-dev` | **状态**：待开发
+### ✅ Issue #4 `[dialer-console]` 开发极简网页拨号盘与实时字幕面板
+- **模块标签**：`mod:dialer-console` | **优先级**：`P0-blocker` | **开发分支**：`dialer-console-dev` | **状态**：已完成
 - **关联规约**：[`specs/issue-4-dialer-console.md`](./specs/issue-4-dialer-console.md)、[`specs/m1-contracts.md`](./specs/m1-contracts.md)
 - **验收标准**：点击“模拟外呼”连接麦克风，支持挂断、静音，并实时展示双向对话字幕。

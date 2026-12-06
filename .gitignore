@@ -39,3 +39,7 @@ target/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+
+# dialer-console dependencies and build output
+node_modules/
+dist/
