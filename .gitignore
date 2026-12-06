@@ -33,3 +33,9 @@ replay_pid*
 target/
 .idea/
 *.iml
+
+# voice-agent virtual environment and Python caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/

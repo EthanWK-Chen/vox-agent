@@ -30,4 +30,14 @@ class CallScriptTest {
         assertThatIllegalArgumentException().isThrownBy(() -> new CallScript(null, maxGreeting + "a"))
                 .withMessageContaining("greeting");
     }
+
+    @Test
+    void normalizesAndValidatesOptionalVoice() {
+        assertThat(new CallScript(null, null, "   ").voice()).isNull();
+        assertThat(new CallScript(null, null, "  longyingmu_v3  ").voice()).isEqualTo("longyingmu_v3");
+        assertThat(new CallScript(null, null, "v".repeat(128)).voice()).hasSize(128);
+        assertThatIllegalArgumentException()
+                .isThrownBy(() -> new CallScript(null, null, "v".repeat(129)))
+                .withMessageContaining("voice");
+    }
 }

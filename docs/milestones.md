@@ -13,15 +13,15 @@
 
 ---
 
-### ⏳ Issue #2 `[call-control]` 搭建 Spring Boot 控制面并实现 LiveKit Room Token 签发接口
-- **模块标签**：`mod:call-control` | **优先级**：`P0-blocker` | **建议分支**：`call-control-dev` | **状态**：待开发
+### ✅ Issue #2 `[call-control]` 搭建 Spring Boot 控制面并实现 LiveKit Room Token 签发接口
+- **模块标签**：`mod:call-control` | **优先级**：`P0-blocker` | **开发分支**：`call-control-dev` | **状态**：已完成
 - **关联规约**：[`specs/issue-2-call-control.md`](./specs/issue-2-call-control.md)、[`specs/m1-contracts.md`](./specs/m1-contracts.md)
 - **验收标准**：提供 `POST /api/calls/start` 接口，返回房间号与前端鉴权 Token，并把话术配置写入 Room Metadata。
 
 ---
 
-### ⏳ Issue #3 `[voice-agent]` 接入 LiveKit Agents 跑通 VAD + 流式 ASR + LLM + 流式 TTS 链路
-- **模块标签**：`mod:voice-agent` | **优先级**：`P0-blocker` | **建议分支**：`voice-agent-dev` | **状态**：待开发
+### ✅ Issue #3 `[voice-agent]` 接入 LiveKit Agents 跑通 VAD + 流式 ASR + LLM + 流式 TTS 链路
+- **模块标签**：`mod:voice-agent` | **优先级**：`P0-blocker` | **开发分支**：`voice-agent-dev` | **状态**：已完成
 - **关联规约**：[`specs/issue-3-voice-agent.md`](./specs/issue-3-voice-agent.md)、[`specs/m1-contracts.md`](./specs/m1-contracts.md)
 - **验收标准**：Agent 自动加入房间，用户说话后能流式合成语音回复，终端打印各环节基础日志。
 

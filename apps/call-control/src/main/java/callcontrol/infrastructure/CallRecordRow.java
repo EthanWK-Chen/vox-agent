@@ -12,11 +12,13 @@ public class CallRecordRow {
     private final String roomName;
     private final String systemPrompt;
     private final String greeting;
+    private final String voice;
 
-    public CallRecordRow(String roomName, String systemPrompt, String greeting) {
+    public CallRecordRow(String roomName, String systemPrompt, String greeting, String voice) {
         this.roomName = roomName;
         this.systemPrompt = systemPrompt;
         this.greeting = greeting;
+        this.voice = voice;
     }
 
     public Long getId() {
@@ -37,5 +39,9 @@ public class CallRecordRow {
 
     public String getGreeting() {
         return greeting;
+    }
+
+    public String getVoice() {
+        return voice;
     }
 }

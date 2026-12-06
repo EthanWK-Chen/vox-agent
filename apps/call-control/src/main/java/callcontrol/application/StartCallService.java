@@ -21,9 +21,13 @@ public class StartCallService {
     }
 
     public StartedCall start(String systemPrompt, String greeting) {
+        return start(systemPrompt, greeting, null);
+    }
+
+    public StartedCall start(String systemPrompt, String greeting, String voice) {
         CallScript script;
         try {
-            script = new CallScript(systemPrompt, greeting);
+            script = new CallScript(systemPrompt, greeting, voice);
         } catch (IllegalArgumentException failure) {
             throw new InvalidScript(failure);
         }

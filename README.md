@@ -35,6 +35,8 @@ wsl.exe -d Ubuntu-22.04 -- make ps
 
 使用 JDK 17 和 Maven 运行 `make call-control` 可启动通话控制服务。多实例配置和接口验证步骤见 [通话控制服务使用指南](apps/call-control/README.md#本地启动)。
 
+使用 Python 3.11+ 和 `uv` 运行 `make voice-agent` 可启动实时语音对话代理。多供应商配置与本地调试步骤见 [实时语音对话代理使用指南](apps/voice-agent/README.md)。
+
 ## 仓库结构
 
 `apps/` 下按业务限界上下文（DDD）命名划分服务模块：

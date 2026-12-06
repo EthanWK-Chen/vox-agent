@@ -29,10 +29,12 @@ class CallController {
     ResponseEntity<StartCallResponse> start(@RequestBody(required = false) StartCallRequest request) {
         StartCallService.StartedCall call;
         if (request == null) {
-            call = startCall.start(null, null);
+            call = startCall.start(null, null, null);
         } else {
-            call = startCall.start(textOrNull(request.systemPrompt(), "systemPrompt"),
-                    textOrNull(request.greeting(), "greeting"));
+            call = startCall.start(
+                    textOrNull(request.systemPrompt(), "systemPrompt"),
+                    textOrNull(request.greeting(), "greeting"),
+                    textOrNull(request.voice(), "voice"));
         }
         return ResponseEntity.ok().cacheControl(CacheControl.noStore())
                 .body(new StartCallResponse(call.roomName(), call.token(), call.livekitUrl()));
@@ -59,7 +61,7 @@ class CallController {
         return value.textValue();
     }
 
-    record StartCallRequest(JsonNode systemPrompt, JsonNode greeting) {}
+    record StartCallRequest(JsonNode systemPrompt, JsonNode greeting, JsonNode voice) {}
 
     record StartCallResponse(String roomName, String token, String livekitUrl) {}
 

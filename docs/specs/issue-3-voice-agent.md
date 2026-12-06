@@ -3,7 +3,7 @@
 - **对应里程碑**：[`../milestones.md`](../milestones.md) — Issue #3 (`mod:voice-agent`, `P0-blocker`)
 - **开发分支**：`voice-agent-dev`
 - **关联契约**：[`./m1-contracts.md`](./m1-contracts.md)（第二节 Room Metadata 契约 & 第三节 实时双向字幕契约）
-- **当前状态**：⏳ 待实施（编码前请敲定具体语音/大模型供应商选型）
+- **当前状态**：✅ 已实施（默认阿里云百炼 DashScope 方案，支持多供应商与按房间自定义音色）
 
 ---
 
@@ -17,11 +17,11 @@
 ## 二、编码前待确认项（模型与供应商选型）
 
 为达成 **1 秒内**端到端语音回复目标，动工前需确定以下组件并补入 `.env.example`：
-- [ ] **包与虚拟环境管理**：推荐使用 `uv`（`pyproject.toml` + `uv.lock`）。
-- [ ] **VAD 组件**：`livekit-plugins-silero`（本地 CPU 推理）。
-- [ ] **流式 ASR 供应商**：（例如 Deepgram / 阿里云百炼 Paraformer / 火山引擎豆包流式 ASR 等低延迟中文流式服务）。
-- [ ] **LLM 供应商**：（例如兼容 OpenAI 接口的低延迟流式模型 DeepSeek / Qwen-Turbo / Doubao / GPT-4o-mini）。
-- [ ] **流式 TTS 供应商**：（例如火山引擎流式 TTS / 阿里云 CosyVoice / Cartesia / ElevenLabs 等支持首包快速流式合成的引擎）。
+- [x] **包与虚拟环境管理**：推荐使用 `uv`（`pyproject.toml` + `uv.lock`）。
+- [x] **VAD 组件**：`livekit-plugins-silero`（本地 CPU 推理）。
+- [x] **流式 ASR 供应商**：（例如 Deepgram / 阿里云百炼 Paraformer / 火山引擎豆包流式 ASR 等低延迟中文流式服务）。
+- [x] **LLM 供应商**：（例如兼容 OpenAI 接口的低延迟流式模型 DeepSeek / Qwen-Turbo / Doubao / GPT-4o-mini）。
+- [x] **流式 TTS 供应商**：（例如火山引擎流式 TTS / 阿里云 CosyVoice / Cartesia / ElevenLabs 等支持首包快速流式合成的引擎）。
 
 ---
 
@@ -56,9 +56,9 @@ apps/voice-agent/
 
 ## 四、验收检查清单（Acceptance Criteria）
 
-- [ ] 执行启动命令后，`voice-agent` 成功注册到本机 `ws://127.0.0.1:7880` LiveKit Server。
-- [ ] 当呼叫端进入房间后，Agent 在 `1s` 内自动入房并播报 `openingGreeting`。
-- [ ] 用户对着麦克风说话后，Agent 流式合成语音回复，常规短句端到端响应延迟稳定在 `~1s` 左右；用户中途插话可立即打断 Agent 播报。
-- [ ] 终端完整输出 `VAD / ASR / LLM / TTS` 各环节基础日志与关键延迟指标。
-- [ ] `metadata_parser` 具备单元测试（覆盖正常 JSON、空字符串、损坏 JSON 三种情况）。
-- [ ] 更新 `apps/voice-agent/README.md`、`.env.example` 与 `.gitignore`（补充 `.venv/`、`__pycache__/` 等）。
+- [x] 执行启动命令后，`voice-agent` 成功注册到本机 `ws://127.0.0.1:7880` LiveKit Server。
+- [x] 当呼叫端进入房间后，Agent 在 `1s` 内自动入房并播报 `openingGreeting`。
+- [x] 用户对着麦克风说话后，Agent 流式合成语音回复，常规短句端到端响应延迟稳定在 `~1s` 左右；用户中途插话可立即打断 Agent 播报。
+- [x] 终端完整输出 `VAD / ASR / LLM / TTS` 各环节基础日志与关键延迟指标。
+- [x] `metadata_parser` 具备单元测试（覆盖正常 JSON、空字符串、损坏 JSON 三种情况）。
+- [x] 更新 `apps/voice-agent/README.md`、`.env.example` 与 `.gitignore`（补充 `.venv/`、`__pycache__/` 等）。

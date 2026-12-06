@@ -28,7 +28,7 @@ class StartCallServiceTest {
     void createsRoomAndTokenBeforeSavingTheSameSession() {
         when(mediaRooms.issueCallerToken(any())).thenReturn(new MediaRoomPort.Connection("jwt", "ws://localhost:7880"));
 
-        StartCallService.StartedCall result = service.start("测试提示词", "您好");
+        StartCallService.StartedCall result = service.start("测试提示词", "您好", "longyingmu_v3");
 
         InOrder order = inOrder(mediaRooms, records);
         ArgumentCaptor<CallSession> created = ArgumentCaptor.forClass(CallSession.class);
@@ -38,7 +38,7 @@ class StartCallServiceTest {
         order.verify(records).save(session);
         assertThat(session.roomName()).matches("call-[0-9]+");
         assertThat(session.callerIdentity()).isEqualTo("caller-" + session.roomName().substring("call-".length()));
-        assertThat(session.script()).isEqualTo(new CallScript("测试提示词", "您好"));
+        assertThat(session.script()).isEqualTo(new CallScript("测试提示词", "您好", "longyingmu_v3"));
         assertThat(result).isEqualTo(new StartCallService.StartedCall(session.roomName(), "jwt", "ws://localhost:7880"));
     }
 
