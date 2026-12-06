@@ -1,0 +1,23 @@
+server:
+  address: 127.0.0.1
+  port: ${SERVER_PORT:8080}
+
+spring:
+  application:
+    name: call-control
+  config:
+    import: "optional:file:./.env[.properties]"
+  datasource:
+    url: "jdbc:mysql://${MYSQL_HOST:127.0.0.1}:${MYSQL_PORT:3306}/${MYSQL_DATABASE:voxagent}?characterEncoding=UTF-8&serverTimezone=UTC&allowPublicKeyRetrieval=true&useSSL=false"
+    username: ${MYSQL_USER:voxagent}
+    password: ${MYSQL_PASSWORD:voxagent-local-app-password}
+
+call-control:
+  snowflake:
+    worker-id: ${CALL_CONTROL_WORKER_ID:0}
+
+livekit:
+  api-url: ${LIVEKIT_API_URL:http://127.0.0.1:7880}
+  ws-url: ${LIVEKIT_WS_URL:ws://127.0.0.1:7880}
+  api-key: ${LIVEKIT_API_KEY:voxagent-dev}
+  api-secret: ${LIVEKIT_API_SECRET:voxagent-local-development-secret-only}

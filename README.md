@@ -33,6 +33,8 @@ wsl.exe -d Ubuntu-22.04 -- make ps
 
 `.env.example` 中的值供本机开发使用。自定义 LiveKit Key 和 Secret 时可使用字母、数字、短横线和下划线，Secret 至少 32 个字符。MySQL 的数据库和账号在空数据卷首次启动时初始化，已有数据卷的账号和密码需要在 MySQL 中更新。
 
+使用 JDK 17 和 Maven 运行 `make call-control` 可启动通话控制服务。多实例配置和接口验证步骤见 [通话控制服务使用指南](apps/call-control/README.md#本地启动)。
+
 ## 仓库结构
 
 `apps/` 下按业务限界上下文（DDD）命名划分服务模块：

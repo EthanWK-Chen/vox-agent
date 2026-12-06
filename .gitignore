@@ -24,7 +24,12 @@ hs_err_pid*
 replay_pid*
 
 # Local engineering & milestone docs
-/docs/
+# /docs/
 
 # Local development credentials
 /.env
+
+# call-control build and IDE files
+target/
+.idea/
+*.iml
