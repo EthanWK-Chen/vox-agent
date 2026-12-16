@@ -10,6 +10,7 @@ from livekit.agents import room_io, vad
 
 from voice_agent.call_assistants import build_scheduler
 from voice_agent.metadata_parser import parse_room_metadata
+from voice_agent.order_lookup import build_tools
 from voice_agent.pipeline_factory import create_agent_session, load_vad
 from voice_agent.speech_agent import SpeechAgent
 from voice_agent.telemetry import (
@@ -53,7 +54,9 @@ async def entrypoint(ctx: agents.JobContext) -> None:
 
     scheduler = build_scheduler()
     await session.start(
-        agent=SpeechAgent(instructions=script.system_prompt, scheduler=scheduler),
+        agent=SpeechAgent(
+            instructions=script.system_prompt, scheduler=scheduler, tools=build_tools()
+        ),
         room=ctx.room,
         room_options=room_io.RoomOptions(
             text_output=room_io.TextOutputOptions(sync_transcription=True),

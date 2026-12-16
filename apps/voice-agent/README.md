@@ -18,6 +18,7 @@ apps/voice-agent/
 │       ├── speech_agent.py      # 按标点将流式回复逐段提交给 TTS
 │       ├── scheduling.py        # 按通话事件执行子智能体计划
 │       ├── call_assistants.py   # 默认子智能体与执行顺序
+│       ├── order_lookup.py     # 可打断的进度提示与模拟查单
 │       ├── playback.py          # 按 LiveKit 播放位置确认可写入历史的文本
 │       └── telemetry.py         # 订阅 VAD/ASR/LLM/TTS/Barge-in 事件并输出耗时日志
 └── tests/
@@ -64,6 +65,14 @@ apps/voice-agent/
 运行单元测试时，`test_one_second_child_falls_back_to_speech_at_500ms` 让子智能体等待 1 秒。Worker 在 500 毫秒预算到期后输出 `[Scheduler] backupPrompt`，将降级话术直接送入 TTS。日志中的 `elapsed_ms` 只统计调度等待，音频合成、网络和客户端播放另计。
 
 默认仅缓存依赖文本的两个子智能体。相同问题可复用正在运行的任务和已完成的结果。超时后新问题仍可正常处理，旧结果不会主动补播。自定义子智能体需使用非阻塞异步调用，只有输入相同就可以复用的无副作用节点才应加入 `cacheable`。
+
+## 模拟查单与异步垫词
+
+演示工具默认关闭。要在本地验证，可在根目录 `.env` 中设置 `VOICE_AGENT_DEMO_ORDER_LOOKUP=true` 并重启 Worker。选用支持函数调用的 LLM，接通后说“请查一下演示订单 1001”。需要引导模型时，可在拨号台话术中写“查询演示订单时直接调用 lookup_order，等待提示由系统播报”。
+
+工具模拟 1 秒的查询。通话空闲超过 500 毫秒时，Worker 记录 `[Tool] progress tool=lookup_order` 并播报一次“好的，我帮您查一下”。提示结束后主智能体根据查询结果回答。演示单 1001 已发货，1002 正在打包，其他号码会提示核对。所有结果都来自本地示例数据。
+
+快速返回的工具会跳过等待提示。播报前或播报中打断，当前查询会取消。可在 [order_lookup.py](src/voice_agent/order_lookup.py) 查看如何为其他异步工具调用 `run_with_progress`。演示结束后可移除该环境变量并重启 Worker。
 
 ## 本地安装与启动
 

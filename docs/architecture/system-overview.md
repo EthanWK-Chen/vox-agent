@@ -74,6 +74,10 @@ sequenceDiagram
         Agent->>Agent: 按用户消息和轮次调度子智能体，汇总本轮建议
         alt 子智能体在本轮预算内返回
             Agent->>Agent: LLM 流式回复按标点断句，逐段送 TTS
+            opt 主模型调用耗时工具
+                Agent->>Agent: 异步查询，空闲超过 500 ms 时播报一次进度提示
+                Agent->>Agent: 提示结束后以工具结果继续生成回复
+            end
         else 等待超时
             Agent->>Agent: 直接提交降级话术给 TTS，慢任务在后台收尾
         end
@@ -108,6 +112,8 @@ sequenceDiagram
 | **合计端到端响应延迟** | **`~730 - 1010 ms`** | 由 `voice-agent/telemetry.py` 在终端输出分阶段实测指标 |
 
 上表为基础语音管道预算。子智能体共用一轮的截止时间，正常路径额外计入实际调度耗时。超时时直接合成预设回复，跳过 LLM。后台任务仅可填充本通电话中按输入隔离的缓存，不会追发过期回复。
+
+主模型发起的工具调用有独立生命周期。LiveKit 的 `RunContext.with_filler` 在通话空闲时安排一次可打断的提示。查询在播放期间继续执行，结果经工具调用链返回主模型，后续推理沿用当前轮次。
 
 打断预算从 Silero VAD 首次报告语音跨过插话门槛起算，至 Agent 停止下行输出并取消 LLM 和 TTS，目标为 **50 ms**。LiveKit 直接取消当前 `SpeechHandle` 并清理音频队列。客户端已接收的音频仍受 WebRTC 播放缓冲影响。
 

@@ -11,7 +11,7 @@ from livekit.agents import llm, tts, vad
 from livekit.agents.voice import io
 import pytest
 
-from voice_agent import pipeline_factory
+from voice_agent import order_lookup, pipeline_factory
 from voice_agent.scheduling import AgentScheduler, Trigger
 from voice_agent.speech_agent import SpeechAgent, _speech_segments
 
@@ -310,6 +310,116 @@ async def test_one_second_child_falls_back_to_speech_at_500ms(
         assert len(started) == 1
         assert "慢任务结果" not in str(session.history.items)
         assert engine.segments == ["暂时无法确认。"]
+    finally:
+        await session.aclose()
+
+
+def test_demo_tool_registration_requires_explicit_opt_in() -> None:
+    assert order_lookup.build_tools({}) == []
+    assert order_lookup.build_tools({"VOICE_AGENT_DEMO_ORDER_LOOKUP": "false"}) == []
+    assert order_lookup.build_tools({"VOICE_AGENT_DEMO_ORDER_LOOKUP": "true"}) == [
+        order_lookup.lookup_order
+    ]
+    with pytest.raises(ValueError, match="VOICE_AGENT_DEMO_ORDER_LOOKUP"):
+        order_lookup.build_tools({"VOICE_AGENT_DEMO_ORDER_LOOKUP": "maybe"})
+
+
+@pytest.mark.parametrize("case", ["slow", "fast", "interrupted", "early_interrupt"])
+async def test_order_tool_plays_progress_then_continues_the_same_turn(
+    monkeypatch: pytest.MonkeyPatch, record_property, case: str
+) -> None:
+    calls = []
+    results = []
+    turns = []
+    started = asyncio.Event()
+    completed = asyncio.Event()
+    cancelled = asyncio.Event()
+    original_lookup = order_lookup._demo_lookup
+
+    async def lookup(order_id):
+        calls.append((order_id, time.perf_counter()))
+        started.set()
+        try:
+            if case in {"interrupted", "early_interrupt"}:
+                await asyncio.Future()
+            if case == "fast":
+                return "演示订单已发货。"
+            return await original_lookup(order_id)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        finally:
+            completed.set()
+
+    async def listener(event, inputs):
+        turns.append(event.turn)
+
+    async def model(agent, chat_ctx, tools, model_settings):
+        outputs = [item for item in chat_ctx.items if isinstance(item, llm.FunctionCallOutput)]
+        if outputs:
+            results.extend(outputs)
+            yield "演示订单已发货。"
+        else:
+            yield llm.ChatChunk(
+                id="order-call",
+                delta=llm.ChoiceDelta(
+                    role="assistant",
+                    tool_calls=[llm.FunctionToolCall(
+                        name="lookup_order", call_id="order-1", arguments='{"order_id":"1001"}'
+                    )],
+                ),
+            )
+
+    monkeypatch.setattr(order_lookup, "_demo_lookup", lookup)
+    monkeypatch.setattr(agents.Agent.default, "llm_node", staticmethod(model))
+    scheduler = AgentScheduler({"listen": listener}, {Trigger.USER_TURN: (("listen",),)})
+    tools = order_lookup.build_tools({"VOICE_AGENT_DEMO_ORDER_LOOKUP": "true"})
+    agent = SpeechAgent(instructions="查询演示订单", tools=tools, scheduler=scheduler)
+    output = _TestAudioOutput()
+    engine = _TestTTS()
+    llm_engine = pipeline_factory.build_llm("dashscope", {"DASHSCOPE_API_KEY": "test"})
+    session = agents.AgentSession(llm=llm_engine, tts=engine)
+    session.output.audio = output
+    try:
+        await session.start(agent=agent)
+        handle = session.generate_reply(user_input="查一下订单1001")
+        if case == "early_interrupt":
+            await asyncio.wait_for(started.wait(), timeout=2)
+            handle.interrupt()
+            await asyncio.wait_for(cancelled.wait(), timeout=2)
+            await asyncio.wait_for(handle.wait_for_playout(), timeout=2)
+            assert results == []
+            assert engine.segments == []
+            return
+        await asyncio.wait_for(output.flushed.wait(), timeout=3)
+        if case != "fast":
+            elapsed = time.perf_counter() - calls[0][1]
+            record_property("progress_ms", round(elapsed * 1000, 1))
+            assert 0.49 <= elapsed < 0.9
+            assert "".join(engine.segments) == order_lookup.ORDER_PROMPT
+            assert not completed.is_set()
+            if case == "interrupted":
+                session.current_speech.interrupt()
+                await asyncio.wait_for(cancelled.wait(), timeout=2)
+                await asyncio.wait_for(handle.wait_for_playout(), timeout=2)
+                assert results == []
+                assert "".join(engine.segments) == order_lookup.ORDER_PROMPT
+                return
+            # 模拟提示仍在播放时结果已到达，不能抢播或重复播报。
+            await asyncio.wait_for(completed.wait(), timeout=2)
+            assert results == []
+            output.finish()
+            await asyncio.wait_for(output.flushed.wait(), timeout=2)
+        assert len(calls) == 1 and calls[0][0] == "1001"
+        prefix = order_lookup.ORDER_PROMPT if case == "slow" else ""
+        assert "".join(engine.segments) == prefix + "演示订单已发货。"
+        output.finish()
+        await asyncio.wait_for(handle.wait_for_playout(), timeout=2)
+        assert handle.exception() is None
+        assert turns == [1]
+        assert len(results) == 1 and "已发货" in results[0].output
+        assert session.history.items[-1].text_content == "演示订单已发货。"
+        assert order_lookup.ORDER_PROMPT not in str(session.history.items)
     finally:
         await session.aclose()
 

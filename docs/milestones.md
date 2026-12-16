@@ -34,7 +34,7 @@
 
 > M2–M4 的 Issue 状态和优先级取自 GitHub，模块标签按本仓库的业务模块命名。标为「计划」的开发分支为拟用名称。
 
-## Milestone 2: v0.2 - L2 打断回滚与星型多智能体底座（待完成）
+## Milestone 2: v0.2 - L2 打断回滚与星型多智能体底座（开发完成，待浏览器实话验收）
 
 **里程碑目标** 实现低延迟语音打断和对话上下文回滚，搭建 `1 主 + N 子` 星型调度，并在子智能体或工具调用耗时时保持通话流畅。[GitHub 里程碑 2](https://github.com/charles-xue/vox-agent/milestone/2)
 
@@ -68,11 +68,12 @@
 - **验收标准** 支持 **300–500 ms** 超时、KV 缓存和 `backupPrompt` 降级。模拟子智能体延迟 **1 秒** 时，主智能体在 **500 ms** 时自动降级回复，耗时任务转入异步旁路。[GitHub Issue #10](https://github.com/charles-xue/vox-agent/issues/10)
 - **验证结果** `voice-agent` 的 58 项自动化测试通过。子智能体延迟 1 秒、等待预算为 500 ms 时，LiveKit 会话的模拟音频出口在 515.2 ms 收到降级首帧。慢任务在后台完成，缓存命中不会重复执行。该测量不含外部 TTS 和浏览器播放。
 
-#### ⬜ Issue #11 `[voice-agent]` 为耗时工具调用增加异步垫词
+#### ✅ Issue #11 `[voice-agent]` 为耗时工具调用增加异步垫词
 
-- **模块标签** `mod:voice-agent` | **优先级** `P1-normal` | **开发分支** `tool-progress-prompts-dev`（计划） | **状态** 开放
+- **模块标签** `mod:voice-agent` | **优先级** `P1-normal` | **开发分支** `tool-progress-prompts-dev` | **状态** 已完成
 - **关联文档** [`specs/voice-agent.md`](./specs/voice-agent.md)
 - **验收标准** 模拟查单工具耗时超过 **500 ms** 时，先播报简短的查询提示，拿到结果后自然接续。[GitHub Issue #11](https://github.com/charles-xue/vox-agent/issues/11)
+- **验证结果** `voice-agent` 的 63 项自动化测试通过。LiveKit 会话使用模拟模型调用查单工具，1 秒查询在 507.8 ms 时已向模拟音频出口提交提示，随后接续结果。还覆盖快速返回、提示前和提示中打断，不重复计轮。
 
 ---
 
