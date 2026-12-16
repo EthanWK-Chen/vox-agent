@@ -23,12 +23,15 @@ apps/voice-agent/
 │   ├── entrypoint.py        # 房间连接、主叫就绪等待、会话启动与开场白播报
 │   ├── metadata_parser.py   # 解析校验 Room Metadata JSON，提供缺省与异常回退
 │   ├── pipeline_factory.py  # 组装 VAD、插话策略及多供应商语音管道
+│   ├── scheduling.py        # 每通电话独立的子智能体事件与分阶段调度
+│   ├── call_assistants.py   # 通话子智能体与默认执行计划
 │   ├── speech_agent.py      # 流式标点断句与逐段合成
 │   ├── playback.py          # 根据播放位置确认可写入上下文的文本
 │   └── telemetry.py         # 订阅管道事件并输出结构化阶段耗时日志
 └── tests/
     ├── test_metadata_parser.py
     ├── test_pipeline_and_telemetry.py
+    ├── test_scheduling.py
     └── test_speech_agent.py
 ```
 
@@ -61,7 +64,13 @@ apps/voice-agent/
 
 ---
 
-## 四、测试与验证基线
+## 四、主子智能体调度
+
+- 每通电话由一个主智能体持有独立调度器。主叫就绪触发一次接通，之后按间隔触发定时事件。每条新用户消息触发客户说话事件，每满指定轮数再触发定轮事件。开场白、预生成片段和工具续答不计轮次。会话退出时停止定时器并触发一次挂断。
+- 每类事件配置一个有序阶段列表。同阶段子智能体并行，跨阶段串行。每个子智能体在同一事件计划中最多出现一次，只能读取事件和前序阶段的只读结果。单节点失败不阻断其他节点，取消信号向下传递。
+- 子智能体提供建议，只有主智能体对外发言。接通和定时的建议按节点保留到下轮，用户及定轮建议只用于本轮。建议仅进入本次模型请求的副本，不写入通话历史或字幕。
+
+## 五、测试与验证基线
 
 - 在仓库根目录执行 `python -m uv run --directory apps/voice-agent pytest -v`，覆盖 Metadata 容错、多供应商组装、遥测、断句顺序、打断后的流取消与上下文回滚。进程内时延测试从 VAD 阈值事件开始计时，检查音频清缓冲及生成退出。
 - 浏览器实测从有效插话到下行最后一个 Agent 音频帧，覆盖 WebRTC 传输与客户端播放缓冲。联调步骤见 [voice-agent 使用指南](../../apps/voice-agent/README.md)。

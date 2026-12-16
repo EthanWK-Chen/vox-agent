@@ -54,11 +54,12 @@
 - **验收标准** 跟踪 TTS 实际播放的字数和时长。打断后，对话历史只保留用户已听到的内容，下一轮以实际播出的部分作为上下文。[GitHub Issue #8](https://github.com/charles-xue/vox-agent/issues/8)
 - **验证结果** `voice-agent` 的 35 项自动化测试通过，覆盖词时间戳对齐、整段回退、零播放时长、开场白、连续打断及正常播完。本地 LiveKit 房间使用合成音频和模拟 VAD 事件联调，打断后会话历史和下一轮 LLM 输入均只包含第一段已播文本。浏览器实话验收待测。
 
-#### ⬜ Issue #9 `[voice-agent]` 构建主子智能体星型 DAG 调度器
+#### ✅ Issue #9 `[voice-agent]` 构建主子智能体星型 DAG 调度器
 
-- **模块标签** `mod:voice-agent` | **优先级** `P0-blocker` | **开发分支** `agent-scheduling-dev`（计划） | **状态** 开放
+- **模块标签** `mod:voice-agent` | **优先级** `P0-blocker` | **开发分支** `agent-scheduling-dev` | **状态** 已完成
 - **关联文档** [`specs/voice-agent.md`](./specs/voice-agent.md)、[`architecture/system-overview.md`](./architecture/system-overview.md)
 - **验收标准** 由一个主智能体调度多个子智能体，支持接通、客户说话、定时、定轮和挂断五类触发事件，并能配置子智能体串行或并行执行。[GitHub Issue #9](https://github.com/charles-xue/vox-agent/issues/9)
+- **验证结果** `voice-agent` 的 48 项自动化测试通过。覆盖五类触发事件、混合串并行、异常隔离、会话清理及工具续答计轮。使用 LiveKit 会话和模拟模型验证子智能体建议只进入本轮请求。
 
 #### ⬜ Issue #10 `[voice-agent]` 实现子智能体超时截断、KV 缓存与降级
 

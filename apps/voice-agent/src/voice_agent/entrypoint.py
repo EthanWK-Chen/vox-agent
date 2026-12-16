@@ -8,6 +8,7 @@ import time
 from livekit import agents
 from livekit.agents import room_io, vad
 
+from voice_agent.call_assistants import build_scheduler
 from voice_agent.metadata_parser import parse_room_metadata
 from voice_agent.pipeline_factory import create_agent_session, load_vad
 from voice_agent.speech_agent import SpeechAgent
@@ -50,8 +51,9 @@ async def entrypoint(ctx: agents.JobContext) -> None:
     )
     attach_session_telemetry(session, room_name=room_name)
 
+    scheduler = build_scheduler()
     await session.start(
-        agent=SpeechAgent(instructions=script.system_prompt),
+        agent=SpeechAgent(instructions=script.system_prompt, scheduler=scheduler),
         room=ctx.room,
         room_options=room_io.RoomOptions(
             text_output=room_io.TextOutputOptions(sync_transcription=True),
@@ -67,6 +69,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             participant.identity,
         )
 
+    await scheduler.connect()
     if script.greeting:
         logger.info(
             "[Greeting] 主动播报开场问候语 | room=%s allow_interruptions=True text=%r",

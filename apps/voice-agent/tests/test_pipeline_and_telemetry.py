@@ -239,9 +239,11 @@ async def test_entrypoint_parses_metadata_starts_session_and_greets() -> None:
     )
     fake_ctx.proc = SimpleNamespace(userdata={})
 
-    with patch(
-        "voice_agent.entrypoint.create_agent_session", return_value=fake_session
-    ) as mock_create_session:
+    scheduler = AsyncMock()
+    with (
+        patch("voice_agent.entrypoint.create_agent_session", return_value=fake_session) as mock_create_session,
+        patch("voice_agent.entrypoint.build_scheduler", return_value=scheduler),
+    ):
         await entrypoint(fake_ctx)
 
     mock_create_session.assert_called_once_with(
@@ -254,4 +256,5 @@ async def test_entrypoint_parses_metadata_starts_session_and_greets() -> None:
     started_agent = fake_session.start.call_args.kwargs["agent"]
     assert started_agent.instructions == "测试外呼提示词"
     fake_ctx.wait_for_participant.assert_awaited_once()
+    scheduler.connect.assert_awaited_once()
     fake_session.say.assert_called_once_with("您好，请问是王先生吗？", allow_interruptions=True)

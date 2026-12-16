@@ -7,11 +7,12 @@ from contextlib import aclosing
 import re
 
 from livekit import agents, rtc
-from livekit.agents import tts
+from livekit.agents import llm, tts
 from livekit.agents.types import USERDATA_TIMED_TRANSCRIPT, USERDATA_TTS_STARTED_TIME
 from livekit.agents.voice.transcription.filters import filter_markdown
 
 from voice_agent.playback import PLAYBACK_SEGMENT, PlaybackAudioOutput, SynthesisSegment
+from voice_agent.scheduling import AgentScheduler
 
 
 _PUNCTUATION = "，。！？；、,.!?;"
@@ -41,12 +42,55 @@ async def _segment_chunks(segment: str) -> AsyncGenerator[str, None]:
 
 
 class SpeechAgent(agents.Agent):
-    """将完整分段交给会话配置的 TTS 供应商。"""
+    """主智能体汇总当轮建议，并将完整分段交给 TTS。"""
+
+    def __init__(
+        self, *, instructions: str, scheduler: AgentScheduler | None = None, **kwargs
+    ) -> None:
+        super().__init__(instructions=instructions, **kwargs)
+        self._scheduler = scheduler
+        self._last_user_id: str | None = None
 
     async def on_enter(self) -> None:
         output = self.session.output.audio
         if output is not None and not isinstance(output, PlaybackAudioOutput):
             self.session.output.audio = PlaybackAudioOutput(output)
+
+    async def on_exit(self) -> None:
+        if self._scheduler is not None:
+            await self._scheduler.aclose()
+
+    async def llm_node(
+        self, chat_ctx: llm.ChatContext, tools: list[llm.Tool], model_settings: agents.ModelSettings
+    ) -> AsyncGenerator[llm.ChatChunk | str | agents.FlushSentinel, None]:
+        # 跳过 SDK 附加的系统指令。工具输出触发的续答不属于新一轮。
+        latest = next(
+            (
+                item for item in reversed(chat_ctx.items)
+                if not isinstance(item, llm.ChatMessage) or item.role != "system"
+            ),
+            None,
+        )
+        if (
+            self._scheduler is not None
+            and isinstance(latest, llm.ChatMessage)
+            and latest.role == "user"
+            and latest.id != self._last_user_id
+        ):
+            self._last_user_id = latest.id
+            advice = await self._scheduler.user_turn(latest.text_content or "")
+            if advice:
+                chat_ctx = chat_ctx.copy()
+                guidance = "本轮通话建议（仅供参考）：\n" + "\n".join(advice.values())
+                chat_ctx.items.insert(
+                    chat_ctx.items.index(latest),
+                    llm.ChatMessage(role="system", content=[guidance]),
+                )
+
+        stream = agents.Agent.default.llm_node(self, chat_ctx, tools, model_settings)
+        async with aclosing(stream):
+            async for chunk in stream:
+                yield chunk
 
     async def tts_node(
         self, text: AsyncIterable[str], model_settings: agents.ModelSettings

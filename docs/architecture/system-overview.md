@@ -56,6 +56,7 @@ sequenceDiagram
     Console->>LK: 连接 WebRTC 房间并发布麦克风音轨
     LK->>Agent: 派发房间 Job 通知 Agent Worker
     Agent->>LK: 自动入房，读取 Room Metadata 话术与音色配置
+    Agent->>Agent: 主叫就绪后启动本通电话的子智能体调度器
     Agent-->>LK: 播报开场问候语（TTS 音频帧 + lk.transcription 字幕）
     LK-->>Console: 播放 Agent 语音 & 渲染 Agent 流式字幕
 
@@ -70,6 +71,7 @@ sequenceDiagram
         end
         Agent-->>LK: 推送用户侧实时识别字幕 (中间态/最终态)
         LK-->>Console: 按 segment.id 原地刷新用户字幕
+        Agent->>Agent: 按用户消息和轮次调度子智能体，汇总本轮建议
         Agent->>Agent: LLM 流式回复按标点断句 -> 每段独立 TTS 合成并流式输出
         Agent-->>LK: 下行回复音轨 + Agent 实时字幕
         LK-->>Console: 播放回复语音 & 刷新 Agent 字幕
@@ -77,8 +79,14 @@ sequenceDiagram
 
     User->>Console: 点击“挂断”
     Console->>LK: 释放本地麦克风并 Disconnect 离开房间
-    LK->>Agent: 感知主叫离开，清理语音管道并退出房间
+    LK->>Agent: 主叫离开，停止定时器，执行挂断计划并释放会话
 ```
+
+### 通话内的星型调度
+
+`SpeechAgent` 负责输入和回复。每个房间有一个 `AgentScheduler`，按事件查找执行计划。一个阶段内的子智能体共享同一份只读输入，主智能体按声明顺序收集结果后才启动下一阶段。依赖只从前一阶段指向后一阶段，子智能体之间没有回调路径。定时事件独立于语音生成运行，同一计时器等待上一次任务结束后再计时。
+
+启用调度时关闭模型预生成，避免中间转写触发子智能体。主智能体仅处理最新的用户消息，工具结果续答和重复推理不重复计轮。事件定义与配置见 [语音代理模块规约](../specs/voice-agent.md)。
 
 ---
 

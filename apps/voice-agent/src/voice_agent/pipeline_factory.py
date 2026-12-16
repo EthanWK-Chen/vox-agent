@@ -383,6 +383,8 @@ def create_agent_session(
     )
 
     turn_handling: agents.TurnHandlingOptions = {
+        # 只为已提交的用户轮次执行子智能体，避免中间转写重复调度。
+        "preemptive_generation": {"enabled": False},
         "endpointing": {
             "mode": "fixed",
             "min_delay": cfg.min_endpointing_delay,

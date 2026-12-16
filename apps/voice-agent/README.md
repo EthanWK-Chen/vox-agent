@@ -16,11 +16,14 @@ apps/voice-agent/
 │       ├── metadata_parser.py   # 解析 Room Metadata JSON，异常/缺省时回退默认话术
 │       ├── pipeline_factory.py  # 按环境变量组装 Silero VAD + 多供应商流式 ASR/LLM/TTS
 │       ├── speech_agent.py      # 按标点将流式回复逐段提交给 TTS
+│       ├── scheduling.py        # 按通话事件执行子智能体计划
+│       ├── call_assistants.py   # 默认子智能体与执行顺序
 │       ├── playback.py          # 按 LiveKit 播放位置确认可写入历史的文本
 │       └── telemetry.py         # 订阅 VAD/ASR/LLM/TTS/Barge-in 事件并输出耗时日志
 └── tests/
     ├── test_metadata_parser.py
     ├── test_pipeline_and_telemetry.py
+    ├── test_scheduling.py
     └── test_speech_agent.py
 ```
 
@@ -37,6 +40,20 @@ apps/voice-agent/
 | `global` | Deepgram `nova-3` (`zh-CN`) | OpenAI 兼容接口 (`gpt-4o-mini` / DeepSeek 等) | Cartesia `sonic-3` (`zh`) | `DEEPGRAM_API_KEY`、`OPENAI_API_KEY`、`CARTESIA_API_KEY` |
 
 > **混搭示例**：若希望使用百炼 Paraformer + DeepSeek (`OPENAI_BASE_URL=https://api.deepseek.com/v1`) + 百炼 CosyVoice，可保持 `VOICE_AGENT_PROVIDER=dashscope`，并设置 `VOICE_AGENT_LLM_PROVIDER=openai`、`VOICE_AGENT_LLM_MODEL=deepseek-chat` 与 `OPENAI_API_KEY`。
+
+## 子智能体调度
+
+每通电话使用独立的调度器。默认子智能体在本地识别客户不方便接听、需要重述等信号，只向主智能体提供本轮建议。接通、定时和挂断时记录通话时长与轮数。配置项放在根目录 `.env`，修改后重启 Worker。
+
+| 配置项 | 默认值 | 用途 |
+|---|---|---|
+| `VOICE_AGENT_CHILD_MODE` | `parallel` | 客户说话时并行执行两个子智能体，设为 `serial` 可依次执行 |
+| `VOICE_AGENT_TIMER_SECONDS` | `30` | 定时间隔，单位为秒，须大于零 |
+| `VOICE_AGENT_EVERY_TURNS` | `3` | 每满多少轮提示主智能体核对需求，须为正整数 |
+
+用拨号台接通后连续说三轮，保持连接至少一个定时周期再挂断。在 Worker 的 `[Scheduler]` 日志核对 `connected`、`user_turn`、`round`、`timer` 和 `hangup`。开场白不计入轮数。
+
+要增加子智能体，可在 [call_assistants.py](src/voice_agent/call_assistants.py) 注册异步函数，并将其名称加入相应事件的计划。例如 `(("a", "b"), ("c",))` 先并行运行 a 和 b，再由 c 读取两者的结果。函数应返回可信的简短建议或 `None`，避免将客户原话拼入系统指令。
 
 ## 本地安装与启动
 
