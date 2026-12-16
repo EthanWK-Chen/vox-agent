@@ -24,6 +24,7 @@ apps/voice-agent/
 │   ├── metadata_parser.py   # 解析校验 Room Metadata JSON，提供缺省与异常回退
 │   ├── pipeline_factory.py  # 组装 VAD、插话策略及多供应商语音管道
 │   ├── speech_agent.py      # 流式标点断句与逐段合成
+│   ├── playback.py          # 根据播放位置确认可写入上下文的文本
 │   └── telemetry.py         # 订阅管道事件并输出结构化阶段耗时日志
 └── tests/
     ├── test_metadata_parser.py
@@ -48,15 +49,19 @@ apps/voice-agent/
    - TTS 按中文和英文逗号、句号、问号、感叹号、分号及顿号接收文本。断句跨 LLM 数据块累积，遇到边界就按顺序提交并刷新 TTS 输入，保留有内容的段落的标点。数字之间的半角逗号和句点保留在同一段。
    - LLM 流正常结束时提交剩余文本，跳过纯空白或纯分隔符片段。打断时丢弃未提交文本及尚未播放的音频，下一轮重新累积文本。
    - 双向字幕继续遵循 [`contracts.md`](./contracts.md) 第三节。
-5. **多供应商可插拔组装**
+5. **打断后的对话上下文回滚**
+   - 播报结束时读取 LiveKit 音频出口报告的已播时长，已合成或仍在队列中的音频不计入已播范围。打断时，LiveKit 在同一次提交中把已确认播出的文本写入会话和 Agent 对话历史，下一轮 LLM 读取这份历史。零已播内容时不添加助手消息，正常播完保留完整回复。
+   - 完整播出的 TTS 分段直接计入历史。分段中途打断时，有可信词结束时间戳则保留截止播放位置的可匹配文本前缀。没有可用时间戳时保留之前完整播出的分段。为避免把未听到的文字写入上下文，此时本段已播的一部分也可能被省略。
+   - 开场白和模型回复遵循相同规则。日志 `[Playback]` 记录 LiveKit 音频出口的已播时长和已确认文本字符数。该时长是 Worker 侧观测值，浏览器扬声器仍受网络与客户端缓冲影响。
+6. **多供应商可插拔组装**
    - 支持通过 `VOICE_AGENT_PROVIDER` 一键切换预设（默认 `dashscope` 阿里云百炼，可选 `volcengine` 火山引擎、`global` Deepgram+OpenAI+Cartesia），也支持通过 `VOICE_AGENT_STT_PROVIDER` / `VOICE_AGENT_LLM_PROVIDER` / `VOICE_AGENT_TTS_PROVIDER` 跨供应商混搭。
    - 若 Room Metadata 中传入非空 `voice`，优先覆盖当前会话的 TTS 音色。
-6. **全链路延迟可观测日志**
+7. **全链路延迟可观测日志**
    - 终端必须清晰打印结构化事件标签：`[Room]`、`[Metadata]`、`[Greeting]`、`[VAD]`、`[ASR]` / `[EOU/ASR]`、`[LLM]`（含 TTFT）、`[TTS]`（含 TTFB）、`[E2E]`（端到端响应耗时）与 `[Barge-in]`。
 
 ---
 
 ## 四、测试与验证基线
 
-- 在仓库根目录执行 `python -m uv run --directory apps/voice-agent pytest -v`，覆盖 Metadata 容错、多供应商组装、遥测、断句顺序与打断后的流取消。进程内时延测试从 VAD 阈值事件开始计时，检查音频清缓冲及生成退出。
+- 在仓库根目录执行 `python -m uv run --directory apps/voice-agent pytest -v`，覆盖 Metadata 容错、多供应商组装、遥测、断句顺序、打断后的流取消与上下文回滚。进程内时延测试从 VAD 阈值事件开始计时，检查音频清缓冲及生成退出。
 - 浏览器实测从有效插话到下行最后一个 Agent 音频帧，覆盖 WebRTC 传输与客户端播放缓冲。联调步骤见 [voice-agent 使用指南](../../apps/voice-agent/README.md)。

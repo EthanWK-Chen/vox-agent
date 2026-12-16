@@ -49,9 +49,10 @@
 
 #### ⬜ Issue #8 `[voice-agent]` 实现打断后的上下文回滚
 
-- **模块标签** `mod:voice-agent` | **优先级** `P0-blocker` | **开发分支** `context-rollback-dev`（计划） | **状态** 开放
+- **模块标签** `mod:voice-agent` | **优先级** `P0-blocker` | **开发分支** `context-rollback-dev` | **状态** 开放（已实现，待浏览器实话验收）
 - **关联文档** [`specs/voice-agent.md`](./specs/voice-agent.md)、[`specs/contracts.md`](./specs/contracts.md)
 - **验收标准** 跟踪 TTS 实际播放的字数和时长。打断后，对话历史只保留用户已听到的内容，下一轮以实际播出的部分作为上下文。[GitHub Issue #8](https://github.com/charles-xue/vox-agent/issues/8)
+- **验证结果** `voice-agent` 的 35 项自动化测试通过，覆盖词时间戳对齐、整段回退、零播放时长、开场白、连续打断及正常播完。本地 LiveKit 房间使用合成音频和模拟 VAD 事件联调，打断后会话历史和下一轮 LLM 输入均只包含第一段已播文本。浏览器实话验收待测。
 
 #### ⬜ Issue #9 `[voice-agent]` 构建主子智能体星型 DAG 调度器
 

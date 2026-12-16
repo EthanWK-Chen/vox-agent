@@ -66,6 +66,7 @@ sequenceDiagram
         Agent->>Agent: Silero VAD 检测语音并行送 ASR 转写
         opt 用户语音跨过插话门槛且当前播报可打断
             Agent->>Agent: 取消本轮生成并清空待播音频
+            Agent->>Agent: 用音频出口的播放位置截断上一轮助手消息
         end
         Agent-->>LK: 推送用户侧实时识别字幕 (中间态/最终态)
         LK-->>Console: 按 segment.id 原地刷新用户字幕

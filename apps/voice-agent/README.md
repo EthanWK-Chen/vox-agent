@@ -16,6 +16,7 @@ apps/voice-agent/
 │       ├── metadata_parser.py   # 解析 Room Metadata JSON，异常/缺省时回退默认话术
 │       ├── pipeline_factory.py  # 按环境变量组装 Silero VAD + 多供应商流式 ASR/LLM/TTS
 │       ├── speech_agent.py      # 按标点将流式回复逐段提交给 TTS
+│       ├── playback.py          # 按 LiveKit 播放位置确认可写入历史的文本
 │       └── telemetry.py         # 订阅 VAD/ASR/LLM/TTS/Barge-in 事件并输出耗时日志
 └── tests/
     ├── test_metadata_parser.py
@@ -79,6 +80,7 @@ python -m uv run --directory apps/voice-agent voice-agent dev
 - `[TTS] 首帧耗时 (TTFB)`
 - `[E2E] 端到端总响应耗时 (pipeline)` 与 `(wall-clock)`
 - `[Barge-in] 用户插话打断 Agent 当前播报`（发生打断时）
+- `[Playback]` 的 `played_ms` 和 `played_chars` 分别记录已播时长和已确认的文本字符数。
 
 ### 3. 本地终端免房间调试（可选）
 
@@ -96,10 +98,11 @@ python -m uv run --directory apps/voice-agent voice-agent console
 python -m uv run --directory apps/voice-agent pytest -v
 ```
 
-## 插话与断句验证
+## 插话、断句与上下文回滚验证
 
 默认的插话门槛是 **200 ms**，触发后 Agent 停止当前播报并取消生成。使用默认设置联调时，`VOICE_AGENT_MIN_INTERRUPTION_DURATION` 为 `0.20` 秒，`VOICE_AGENT_MIN_INTERRUPTION_WORDS` 为 `0`。
 
 1. 从拨号台发起通话，请 Agent 生成包含多个标点的连续回复。确认第一段可在后续文本生成期间开始播报，后续段按序播放。
 2. 在开场白或长回复播放期间，用耳机避免回声，插入一句连续讲话。确认当前播报停止，旧回复的剩余内容未继续播出，Agent 能根据插话开始下一轮回复。可在 Worker 终端按 `speech_id` 查看 `[Barge-in]` 日志。
 3. 自动化测试检验从 VAD 阈值事件到 Worker 清空音频队列和生成退出的 **50 ms** 预算。如需记录浏览器端停止播放时间，在同一次录音中采集麦克风与远端音轨，定位有效插话和最后一帧远端语音。该测量包含 WebRTC 和浏览器播放缓冲。
+4. 让 Agent 按顺序念出几个容易区分的信息，在听完第一段后打断并问它刚才说了什么。核对 `[Playback]` 的播放位置及 `[LLM]` 的 `interrupted=True` 上下文文本。遇到没有词结束时间戳的供应商，回滚保留已完整播出的分段。

@@ -7,7 +7,7 @@ from collections.abc import AsyncGenerator
 import time
 
 from livekit import agents, rtc
-from livekit.agents import tts, vad
+from livekit.agents import llm, tts, vad
 from livekit.agents.voice import io
 import pytest
 
@@ -62,13 +62,22 @@ class _TestVAD(vad.VAD):
 
 
 class _TestTTS(tts.TTS):
-    def __init__(self, *, streaming: bool = True, hold_synthesis: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        streaming: bool = True,
+        hold_synthesis: bool = False,
+        frames_per_segment: int = 1,
+        word_timings: dict[str, list[io.TimedString]] | None = None,
+    ) -> None:
         super().__init__(
             capabilities=tts.TTSCapabilities(streaming=streaming), sample_rate=24_000, num_channels=1
         )
         self.segments: list[str] = []
         self.closed_at: float | None = None
         self.hold_synthesis = hold_synthesis
+        self.frames_per_segment = frames_per_segment
+        self.word_timings = word_timings or {}
 
     def synthesize(self, text, *, conn_options) -> tts.ChunkedStream:
         assert not self.capabilities.streaming
@@ -104,7 +113,10 @@ class _TestSynthesis(tts.SynthesizeStream):
                 elif pending:
                     engine.segments.append(pending)
                     output.start_segment(segment_id=str(len(engine.segments)))
-                    output.push_frame(rtc.AudioFrame.create(24_000, 1, 480))
+                    if timings := engine.word_timings.get(pending):
+                        output.push_timed_transcript(timings)
+                    for _ in range(engine.frames_per_segment):
+                        output.push_frame(rtc.AudioFrame.create(24_000, 1, 480))
                     output.end_segment()
                     pending = ""
                     if engine.hold_synthesis:
@@ -114,26 +126,41 @@ class _TestSynthesis(tts.SynthesizeStream):
 
 
 class _TestAudioOutput(io.AudioOutput):
-    def __init__(self) -> None:
-        super().__init__(label="test", capabilities=io.AudioOutputCapabilities(pause=True))
+    def __init__(self, *, sample_rate: int | None = None) -> None:
+        super().__init__(
+            label="test", capabilities=io.AudioOutputCapabilities(pause=True), sample_rate=sample_rate
+        )
         self.received = asyncio.Event()
+        self.flushed = asyncio.Event()
         self.buffered: list[rtc.AudioFrame] = []
         self.cleared_at: float | None = None
+        self.playback_position = 0.0
 
     async def capture_frame(self, frame: rtc.AudioFrame) -> None:
         await super().capture_frame(frame)
+        if self.sample_rate is not None:
+            assert frame.sample_rate == self.sample_rate
         self.buffered.append(frame)
         self.on_playback_started(created_at=time.time())
         self.received.set()
 
     def flush(self) -> None:
         super().flush()
+        if self.buffered:
+            self.flushed.set()
 
     def clear_buffer(self) -> None:
         if self.buffered:
             self.cleared_at = time.perf_counter()
-            self.buffered.clear()
-            self.on_playback_finished(playback_position=0, interrupted=True)
+            self.finish(interrupted=True)
+
+    def finish(self, *, interrupted: bool = False) -> None:
+        position = (
+            self.playback_position if interrupted else sum(frame.duration for frame in self.buffered)
+        )
+        self.buffered.clear()
+        self.flushed.clear()
+        self.on_playback_finished(playback_position=position, interrupted=interrupted)
 
     def pause(self) -> None:
         raise AssertionError("Expected cancellation instead of pausing speech")
@@ -155,6 +182,82 @@ async def test_tts_node_synthesizes_all_segments_in_order(streaming: bool) -> No
         frames = [frame async for frame in agent.tts_node(source(), agents.ModelSettings())]
         assert engine.segments == ["请稍等，", "正在查询。", "谢谢"]
         assert sum(frame.duration for frame in frames) >= 0.060
+    finally:
+        await session.aclose()
+
+
+@pytest.mark.parametrize(
+    ("greeting", "playback_position", "word_timings", "interrupted", "expected"),
+    [
+        (False, 0.0, [], True, []),
+        (False, 0.115, [], True, ["开头，"]),
+        (False, 0.150, [("继续", 0.03), ("说明", 0.07)], True, ["开头，继续"]),
+        (False, 0.150, [("另外", 0.03), ("继续", 0.04)], True, ["开头，"]),
+        (True, 0.150, [("继续", 0.03), ("说明", 0.07)], True, ["开头，继续"]),
+        (False, 0.0, [], False, ["开头，继续说明。未播尾段。"]),
+    ],
+    ids=["buffered-only", "segment-fallback", "aligned-word", "unaligned-word", "greeting", "complete"],
+)
+async def test_next_reply_sees_only_the_played_text(
+    greeting: bool,
+    playback_position: float,
+    word_timings: list[tuple[str, float]],
+    interrupted: bool,
+    expected: list[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    text = "开头，继续说明。未播尾段。"
+    engine = _TestTTS(
+        frames_per_segment=5,
+        word_timings={
+            "继续说明。": [io.TimedString(text=word, end_time=end) for word, end in word_timings]
+        },
+    )
+    # 验证 TTS 与 LiveKit 音频出口采样率不同的房间路径。
+    output = _TestAudioOutput(sample_rate=48_000)
+    output.playback_position = playback_position
+    model = pipeline_factory.build_llm("dashscope", {"DASHSCOPE_API_KEY": "test"})
+    session = agents.AgentSession(tts=engine, llm=model)
+    session.output.audio = output
+    reply_contexts: list[llm.ChatContext] = []
+
+    class TestAgent(SpeechAgent):
+        async def llm_node(self, chat_ctx, tools, model_settings):
+            reply_contexts.append(chat_ctx.copy())
+            yield "收到。" if chat_ctx.items[-1].text_content == "请继续" else text
+
+    def replies(chat_ctx: llm.ChatContext) -> list[str | None]:
+        return [
+            item.text_content
+            for item in chat_ctx.items
+            if isinstance(item, llm.ChatMessage) and item.role == "assistant"
+        ]
+
+    caplog.set_level("INFO", logger="voice_agent.playback")
+    try:
+        await session.start(agent=TestAgent(instructions="test"))
+        first = session.say(text) if greeting else session.generate_reply(user_input="第一轮")
+        await asyncio.wait_for(output.flushed.wait(), timeout=2)
+        assert engine.segments == ["开头，", "继续说明。", "未播尾段。"]
+        if interrupted:
+            first.interrupt()
+        else:
+            output.finish()
+        await asyncio.wait_for(first.wait_for_playout(), timeout=2)
+        assert replies(session.history) == expected
+        assert f"played_chars={sum(map(len, expected))} " in caplog.text
+        if interrupted:
+            assert f"played_ms={playback_position * 1000:.1f} " in caplog.text
+
+        second = session.generate_reply(user_input="请继续")
+        await asyncio.wait_for(output.flushed.wait(), timeout=2)
+        assert replies(reply_contexts[-1]) == expected
+        assert reply_contexts[-1].items[-1].text_content == "请继续"
+        # 第二次打断的播放位置是独立的，不能把上一轮进度计入本轮。
+        output.playback_position = 0.0
+        second.interrupt()
+        await asyncio.wait_for(second.wait_for_playout(), timeout=2)
+        assert replies(session.history) == expected
     finally:
         await session.aclose()
 
