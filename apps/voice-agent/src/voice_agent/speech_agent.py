@@ -12,7 +12,7 @@ from livekit.agents.types import USERDATA_TIMED_TRANSCRIPT, USERDATA_TTS_STARTED
 from livekit.agents.voice.transcription.filters import filter_markdown
 
 from voice_agent.playback import PLAYBACK_SEGMENT, PlaybackAudioOutput, SynthesisSegment
-from voice_agent.scheduling import AgentScheduler
+from voice_agent.scheduling import AgentScheduler, AgentTimeout
 
 
 _PUNCTUATION = "，。！？；、,.!?;"
@@ -78,7 +78,12 @@ class SpeechAgent(agents.Agent):
             and latest.id != self._last_user_id
         ):
             self._last_user_id = latest.id
-            advice = await self._scheduler.user_turn(latest.text_content or "")
+            try:
+                advice = await self._scheduler.user_turn(latest.text_content or "")
+            except AgentTimeout as timeout:
+                # 不再等待模型首字，保留原语音流的打断、字幕和回滚行为。
+                yield timeout.backup_prompt
+                return
             if advice:
                 chat_ctx = chat_ctx.copy()
                 guidance = "本轮通话建议（仅供参考）：\n" + "\n".join(advice.values())

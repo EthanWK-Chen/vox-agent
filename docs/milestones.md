@@ -61,11 +61,12 @@
 - **验收标准** 由一个主智能体调度多个子智能体，支持接通、客户说话、定时、定轮和挂断五类触发事件，并能配置子智能体串行或并行执行。[GitHub Issue #9](https://github.com/charles-xue/vox-agent/issues/9)
 - **验证结果** `voice-agent` 的 48 项自动化测试通过。覆盖五类触发事件、混合串并行、异常隔离、会话清理及工具续答计轮。使用 LiveKit 会话和模拟模型验证子智能体建议只进入本轮请求。
 
-#### ⬜ Issue #10 `[voice-agent]` 实现子智能体超时截断、KV 缓存与降级
+#### ✅ Issue #10 `[voice-agent]` 实现子智能体超时截断、KV 缓存与降级
 
-- **模块标签** `mod:voice-agent` | **优先级** `P0-blocker` | **开发分支** `agent-timeout-dev`（计划） | **状态** 开放 | **附加标签** `perf`
+- **模块标签** `mod:voice-agent` | **优先级** `P0-blocker` | **开发分支** `agent-timeout-dev` | **状态** 已完成 | **附加标签** `perf`
 - **关联文档** [`specs/voice-agent.md`](./specs/voice-agent.md)、[`architecture/system-overview.md`](./architecture/system-overview.md)
 - **验收标准** 支持 **300–500 ms** 超时、KV 缓存和 `backupPrompt` 降级。模拟子智能体延迟 **1 秒** 时，主智能体在 **500 ms** 时自动降级回复，耗时任务转入异步旁路。[GitHub Issue #10](https://github.com/charles-xue/vox-agent/issues/10)
+- **验证结果** `voice-agent` 的 58 项自动化测试通过。子智能体延迟 1 秒、等待预算为 500 ms 时，LiveKit 会话的模拟音频出口在 515.2 ms 收到降级首帧。慢任务在后台完成，缓存命中不会重复执行。该测量不含外部 TTS 和浏览器播放。
 
 #### ⬜ Issue #11 `[voice-agent]` 为耗时工具调用增加异步垫词
 

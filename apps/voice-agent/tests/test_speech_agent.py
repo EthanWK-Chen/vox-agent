@@ -12,6 +12,7 @@ from livekit.agents.voice import io
 import pytest
 
 from voice_agent import pipeline_factory
+from voice_agent.scheduling import AgentScheduler, Trigger
 from voice_agent.speech_agent import SpeechAgent, _speech_segments
 
 
@@ -258,6 +259,57 @@ async def test_next_reply_sees_only_the_played_text(
         second.interrupt()
         await asyncio.wait_for(second.wait_for_playout(), timeout=2)
         assert replies(session.history) == expected
+    finally:
+        await session.aclose()
+
+
+async def test_one_second_child_falls_back_to_speech_at_500ms(
+    monkeypatch: pytest.MonkeyPatch, record_property
+) -> None:
+    started = []
+    finished = asyncio.Event()
+
+    async def child(event, inputs):
+        if event.text == "其他问题":
+            return "另一条建议"
+        started.append(time.perf_counter())
+        await asyncio.sleep(1)
+        finished.set()
+        return "慢任务结果"
+
+    def unexpected_model(*args):
+        pytest.fail("超时回复不应等待模型")
+
+    monkeypatch.setattr(agents.Agent.default, "llm_node", staticmethod(unexpected_model))
+    scheduler = AgentScheduler(
+        {"slow": child}, {Trigger.USER_TURN: (("slow",),)},
+        cacheable=frozenset({"slow"}), timeout_ms=500, backup_prompt="暂时无法确认。",
+    )
+    output = _TestAudioOutput()
+    engine = _TestTTS()
+    model = pipeline_factory.build_llm("dashscope", {"DASHSCOPE_API_KEY": "test"})
+    session = agents.AgentSession(llm=model, tts=engine)
+    session.output.audio = output
+    try:
+        await session.start(agent=SpeechAgent(instructions="test", scheduler=scheduler))
+        await scheduler.connect()
+        handle = session.generate_reply(user_input="问题")
+        await asyncio.wait_for(output.received.wait(), timeout=2)
+        elapsed = time.perf_counter() - started[0]
+        record_property("fallback_frame_ms", round(elapsed * 1000, 1))
+        assert 0.48 <= elapsed < 0.65  # 含事件循环调度和模拟 TTS 的开销
+        assert not finished.is_set()
+        assert engine.segments == ["暂时无法确认。"]
+        await asyncio.wait_for(output.flushed.wait(), timeout=1)
+        output.finish()
+        await asyncio.wait_for(handle.wait_for_playout(), timeout=1)
+        assert session.history.items[-1].text_content == "暂时无法确认。"
+        assert await scheduler.user_turn("其他问题") == {"slow": "另一条建议"}
+        await asyncio.wait_for(finished.wait(), timeout=1)
+        assert await scheduler.user_turn("问题") == {"slow": "慢任务结果"}
+        assert len(started) == 1
+        assert "慢任务结果" not in str(session.history.items)
+        assert engine.segments == ["暂时无法确认。"]
     finally:
         await session.aclose()
 

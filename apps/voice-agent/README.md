@@ -24,6 +24,7 @@ apps/voice-agent/
     ├── test_metadata_parser.py
     ├── test_pipeline_and_telemetry.py
     ├── test_scheduling.py
+    ├── test_agent_timeout.py
     └── test_speech_agent.py
 ```
 
@@ -50,10 +51,19 @@ apps/voice-agent/
 | `VOICE_AGENT_CHILD_MODE` | `parallel` | 客户说话时并行执行两个子智能体，设为 `serial` 可依次执行 |
 | `VOICE_AGENT_TIMER_SECONDS` | `30` | 定时间隔，单位为秒，须大于零 |
 | `VOICE_AGENT_EVERY_TURNS` | `3` | 每满多少轮提示主智能体核对需求，须为正整数 |
+| `VOICE_AGENT_CHILD_TIMEOUT_MS` | `500` | 每轮子智能体的总等待上限，可设为 300–500 毫秒 |
+| `VOICE_AGENT_CACHE_TTL_SECONDS` | `30` | 本通电话内的缓存有效期，单位为秒，须大于零 |
+| `VOICE_AGENT_BACKUP_PROMPT` | 见 [配置模板](../../.env.example) | 超时时主智能体直接播报的非空话术，建议使用简短且可独立成句的文本 |
 
 用拨号台接通后连续说三轮，保持连接至少一个定时周期再挂断。在 Worker 的 `[Scheduler]` 日志核对 `connected`、`user_turn`、`round`、`timer` 和 `hangup`。开场白不计入轮数。
 
 要增加子智能体，可在 [call_assistants.py](src/voice_agent/call_assistants.py) 注册异步函数，并将其名称加入相应事件的计划。例如 `(("a", "b"), ("c",))` 先并行运行 a 和 b，再由 c 读取两者的结果。函数应返回可信的简短建议或 `None`，避免将客户原话拼入系统指令。
+
+### 超时与缓存验证
+
+运行单元测试时，`test_one_second_child_falls_back_to_speech_at_500ms` 让子智能体等待 1 秒。Worker 在 500 毫秒预算到期后输出 `[Scheduler] backupPrompt`，将降级话术直接送入 TTS。日志中的 `elapsed_ms` 只统计调度等待，音频合成、网络和客户端播放另计。
+
+默认仅缓存依赖文本的两个子智能体。相同问题可复用正在运行的任务和已完成的结果。超时后新问题仍可正常处理，旧结果不会主动补播。自定义子智能体需使用非阻塞异步调用，只有输入相同就可以复用的无副作用节点才应加入 `cacheable`。
 
 ## 本地安装与启动
 

@@ -62,3 +62,5 @@ wsl.exe -d Ubuntu-22.04 -- make ps
 - [实时语音对话代理](apps/voice-agent/README.md)（`voice-agent`）负责房间自动接入与实时语音对话。模块指南提供流式断句、插话停播、上下文回滚和[子智能体调度](apps/voice-agent/README.md#子智能体调度)的验证步骤。
 - [拨号与字幕控制台](apps/dialer-console/README.md)（`dialer-console`）提供模拟拨号、通话控制与实时双向字幕界面。
 - [LiveKit 配置](infra/livekit/livekit.yaml) 定义本地实时媒体服务。
+
+子智能体默认共用 500 毫秒等待预算。配置降级话术和会话缓存时，请参阅[超时与缓存验证](apps/voice-agent/README.md#超时与缓存验证)。

@@ -6,7 +6,7 @@ from collections.abc import Mapping
 import logging
 import os
 
-from voice_agent.scheduling import AgentScheduler, CallEvent, Trigger
+from voice_agent.scheduling import DEFAULT_BACKUP_PROMPT, AgentScheduler, CallEvent, Trigger
 
 logger = logging.getLogger(__name__)
 
@@ -57,4 +57,8 @@ def build_scheduler(env: Mapping[str, str] | None = None) -> AgentScheduler:
         },
         timer_seconds=float(source.get("VOICE_AGENT_TIMER_SECONDS", "30")),
         every_turns=int(source.get("VOICE_AGENT_EVERY_TURNS", "3")),
+        timeout_ms=int(source.get("VOICE_AGENT_CHILD_TIMEOUT_MS", "500")),
+        backup_prompt=source.get("VOICE_AGENT_BACKUP_PROMPT", DEFAULT_BACKUP_PROMPT),
+        cacheable=frozenset(listeners),
+        cache_ttl_seconds=float(source.get("VOICE_AGENT_CACHE_TTL_SECONDS", "30")),
     )
