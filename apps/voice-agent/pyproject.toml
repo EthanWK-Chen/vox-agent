@@ -10,6 +10,7 @@ dependencies = [
     "livekit-plugins-aliyun>=1.9.1,<1.10",
     "livekit-plugins-volcengine>=1.9.1,<1.10",
     "python-dotenv>=1.0.1",
+    "pyyaml>=6.0,<7",
 ]
 
 [project.scripts]

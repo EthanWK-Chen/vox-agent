@@ -2581,6 +2581,7 @@ dependencies = [
     { name = "livekit-plugins-aliyun" },
     { name = "livekit-plugins-volcengine" },
     { name = "python-dotenv" },
+    { name = "pyyaml" },
 ]
 
 [package.dev-dependencies]
@@ -2596,6 +2597,7 @@ requires-dist = [
     { name = "livekit-plugins-aliyun", specifier = ">=1.9.1,<1.10" },
     { name = "livekit-plugins-volcengine", specifier = ">=1.9.1,<1.10" },
     { name = "python-dotenv", specifier = ">=1.0.1" },
+    { name = "pyyaml", specifier = ">=6.0,<7" },
 ]
 
 [package.metadata.requires-dev]

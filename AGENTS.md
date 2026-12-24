@@ -7,7 +7,7 @@
 ## 1. 模块拓扑（DDD 限界上下文）
 
 - [`apps/call-control`](./apps/call-control/)：通话控制服务（Java 17 / Spring Boot 3.3 / MyBatis-Plus / Flyway），严格遵循 `interfaces → application → domain ← infrastructure` 四层结构。
-- [`apps/voice-agent`](./apps/voice-agent/)：实时语音对话代理（Python 3.11+ / `livekit-agents` / Silero VAD + 流式 ASR/LLM/TTS）。采用[端口与适配器](./docs/architecture/voice-agent.md)，领域与应用仅依赖标准库和内层业务包，外部实现由 `bootstrap` 装配。
+- [`apps/voice-agent`](./apps/voice-agent/)：实时语音对话代理（Python 3.11+ / `livekit-agents` / Silero VAD + 流式 ASR/LLM/TTS）。采用[端口与适配器](./docs/architecture/voice-agent.md)，领域与应用仅依赖标准库和内层业务包，外部实现由 `bootstrap` 装配。[可选调度](./apps/voice-agent/README.md#可选的主子智能体调度)规则位于 `domain/scheduling`，各通话的任务由 `application/scheduling` 管理。
 - [`apps/dialer-console`](./apps/dialer-console/)：拨号与实时字幕控制台（TypeScript / Vite / React / Mantine / `livekit-client`）。
 - [`infra/`](./infra/) & [`compose.yaml`](./compose.yaml)：本地实时媒体与存储底座（LiveKit + Redis + MySQL）及多端联调脚本。
 

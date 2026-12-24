@@ -1,0 +1,86 @@
+"""业务事件同步登记任务，观测通知单独排队，两者不互相等待。"""
+
+import asyncio
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import Literal
+
+from voice_agent.domain.scheduling.plan import EventKind
+
+
+@dataclass(frozen=True, slots=True)
+class CallEvent:
+    call_id: str
+    sequence: int
+    kind: EventKind
+    turn: int
+    elapsed_ms: int
+    period: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimeEvent:
+    call_id: str
+    kind: Literal["speech_interrupted", "agent_started", "agent_completed", "agent_failed"]
+    timestamp: float
+    turn: int
+    task_id: str
+    agent: str | None = None
+    elapsed_ms: int | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    error: str | None = None
+
+
+Observer = Callable[[RuntimeEvent], Awaitable[None]]
+
+
+class RuntimeEvents:
+    def __init__(
+        self, call_id: str, observers: tuple[Observer, ...] = (), *, capacity: int = 128
+    ) -> None:
+        if capacity <= 0:
+            raise ValueError("capacity must be positive")
+        self.call_id = call_id
+        self.dropped = 0
+        self._observers = observers
+        self._queue: asyncio.Queue[RuntimeEvent] = asyncio.Queue(capacity)
+        self._consumer: asyncio.Task | None = None
+        self._interruptions: set[str] = set()
+
+    def interrupted(self, speech_id: str, turn: int) -> None:
+        if self._observers and speech_id not in self._interruptions:
+            self._interruptions.add(speech_id)
+            self.publish("speech_interrupted", turn, speech_id)
+
+    def publish(self, kind, turn: int, task_id: str, **details) -> None:
+        if not self._observers:
+            return
+        if self._consumer is None:
+            self._consumer = asyncio.create_task(self._consume())
+        event = RuntimeEvent(self.call_id, kind, time.monotonic(), turn, task_id, **details)
+        try:
+            self._queue.put_nowait(event)
+        except asyncio.QueueFull:
+            self.dropped += 1
+
+    async def _consume(self) -> None:
+        while True:
+            event = await self._queue.get()
+            for observer in self._observers:
+                try:
+                    await observer(event)
+                except Exception:
+                    # 遥测异常不向分析任务传播，也不生成另一条失败通知。
+                    continue
+
+    async def close(self) -> None:
+        self._observers = ()
+        self._interruptions.clear()
+        if self._consumer is not None:
+            self._consumer.cancel()
+            await asyncio.gather(self._consumer, return_exceptions=True)
+            self._consumer = None
+        while not self._queue.empty():
+            self._queue.get_nowait()

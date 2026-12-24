@@ -18,12 +18,13 @@ def create_agent_session(
     vad_instance: vad.VAD | None = None,
     voice_override: str | None = None,
     env: Mapping[str, str] | None = None,
+    scheduling: bool = False,
 ) -> agents.AgentSession:
     """创建支持插话打断的全双工 ``AgentSession``。"""
     cfg = resolve_pipeline_config(env)
     resolved_vad = vad_instance if vad_instance is not None else providers.load_vad(env)
     stt_engine = providers.build_stt(cfg.stt_provider, env)
-    llm_engine = providers.build_llm(cfg.llm_provider, env)
+    llm_engine = providers.build_llm(cfg.llm_provider, env, scheduling=scheduling)
     tts_engine = providers.build_tts(cfg.tts_provider, env, voice_override=voice_override)
 
     logger.info(
@@ -53,6 +54,9 @@ def create_agent_session(
             "resume_false_interruption": False,
         },
     }
+
+    if scheduling:
+        turn_handling["preemptive_generation"] = {"enabled": False}
 
     return agents.AgentSession(
         vad=resolved_vad,

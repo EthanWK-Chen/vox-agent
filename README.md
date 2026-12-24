@@ -56,6 +56,8 @@ wsl.exe -d Ubuntu-22.04 -- make ps
 
 语音代理就绪后，可听到开场问候并看到字幕。完成三轮问答，再测试播报中途打断、静音和挂断。控制台的单独启动与错误排查见 [拨号与字幕控制台](apps/dialer-console/README.md)。
 
+主子智能体调度默认关闭。可通过 `VOICE_AGENT_SCHEDULE_PATH` 指定本地 YAML。启用后会额外调用分析模型，具体配置与恢复方法见[语音代理调度说明](apps/voice-agent/README.md#可选的主子智能体调度)。
+
 ## 仓库结构
 
 `apps/` 下按业务限界上下文（DDD）命名划分服务模块：

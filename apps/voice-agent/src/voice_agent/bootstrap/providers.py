@@ -6,10 +6,36 @@ from typing import Mapping
 from livekit.agents import llm, stt, tts, vad
 from livekit.plugins import aliyun, cartesia, deepgram, openai, silero, volcengine
 
+from voice_agent.bootstrap.scheduling import ModelConfig
 from voice_agent.bootstrap.settings import (
     env_float, env_str, normalize_provider, require_env, resolve_pipeline_config,
 )
+from voice_agent.infrastructure.analysis import Endpoint
+from voice_agent.infrastructure.livekit.dashscope import ScheduledDashScopeLLM
 from voice_agent.infrastructure.tts.cosyvoice.engine import CosyVoiceTTS
+
+
+_VOLCENGINE_LLM_URL = "https://ark.cn-beijing.volces.com/api/v3/"
+
+
+def analysis_endpoints(
+    models: Mapping[str, ModelConfig], env: Mapping[str, str] | None = None,
+) -> dict[str, Endpoint]:
+    """按角色解析模型，YAML 无法覆盖密钥和请求地址。"""
+    source = env if env is not None else os.environ
+    providers = {
+        "dashscope": ("DASHSCOPE_API_KEY", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
+        "volcengine": (
+            "VOLCENGINE_LLM_API_KEY", env_str(source, "VOLCENGINE_LLM_BASE_URL") or _VOLCENGINE_LLM_URL,
+        ),
+        "openai": ("OPENAI_API_KEY", env_str(source, "OPENAI_BASE_URL") or "https://api.openai.com/v1"),
+    }
+    endpoints = {}
+    for name, model in models.items():
+        key, url = providers[model.provider]
+        token = require_env(source, (key,), f"agents.{name}.model")
+        endpoints[name] = Endpoint(url, token, model.model, model.temperature, model.max_output_tokens)
+    return endpoints
 
 
 def load_vad(env: Mapping[str, str] | None = None) -> vad.VAD:
@@ -96,7 +122,9 @@ def build_stt(provider: str, env: Mapping[str, str] | None = None) -> stt.STT:
     )
 
 
-def build_llm(provider: str, env: Mapping[str, str] | None = None) -> llm.LLM:
+def build_llm(
+    provider: str, env: Mapping[str, str] | None = None, *, scheduling: bool = False
+) -> llm.LLM:
     """为选定供应商创建流式 LLM 适配器。"""
     source = env if env is not None else os.environ
     normalized = normalize_provider(provider)
@@ -105,7 +133,8 @@ def build_llm(provider: str, env: Mapping[str, str] | None = None) -> llm.LLM:
     if normalized == "dashscope":
         api_key = require_env(source, ("DASHSCOPE_API_KEY",), "DashScope LLM")
         model = env_str(source, "VOICE_AGENT_LLM_MODEL", "qwen-flash") or "qwen-flash"
-        return aliyun.LLM(
+        engine = ScheduledDashScopeLLM if scheduling else aliyun.LLM
+        return engine(
             api_key=api_key,
             model=model,
             temperature=temperature,
@@ -113,14 +142,7 @@ def build_llm(provider: str, env: Mapping[str, str] | None = None) -> llm.LLM:
 
     if normalized == "volcengine":
         api_key = require_env(source, ("VOLCENGINE_LLM_API_KEY",), "Volcengine LLM")
-        base_url = (
-            env_str(
-                source,
-                "VOLCENGINE_LLM_BASE_URL",
-                "https://ark.cn-beijing.volces.com/api/v3/",
-            )
-            or "https://ark.cn-beijing.volces.com/api/v3/"
-        )
+        base_url = env_str(source, "VOLCENGINE_LLM_BASE_URL") or _VOLCENGINE_LLM_URL
         model = (
             env_str(source, "VOICE_AGENT_LLM_MODEL", "doubao-seed-2-0-lite-260215")
             or "doubao-seed-2-0-lite-260215"

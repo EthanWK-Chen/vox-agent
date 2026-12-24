@@ -4,15 +4,20 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 import time
 
 from livekit import agents, rtc
-from livekit.agents import llm, tts, vad
+from livekit.agents import llm, stt, tts, vad
 from livekit.agents.voice import io
 import pytest
 
 from voice_agent.bootstrap import pipeline, providers
+from voice_agent.application.ports.analysis import Result
+from voice_agent.application.scheduling.call import CallScheduler
+from voice_agent.bootstrap.scheduling import load_schedule
 from voice_agent.bootstrap.synthesis import synthesize, wrap_output
+from voice_agent.domain.conversation.memory import Change, CommunicationState, Intent, Needs
 from voice_agent.domain.speech.playback import SynthesisSegment
 from voice_agent.infrastructure.livekit.audio_output import PLAYBACK_SEGMENT, PlaybackAudioOutput
 from voice_agent.interfaces.livekit.speech_agent import SpeechAgent
@@ -148,6 +153,193 @@ class _TestAudioOutput(io.AudioOutput):
 
     def pause(self) -> None:
         raise AssertionError("Expected cancellation instead of pausing speech")
+
+
+class _ScheduledTestAgent(SpeechAgent):
+    """让 SDK 按真实 STT 端点顺序调用轮次回调。"""
+
+    async def stt_node(self, audio, model_settings):
+        while True:
+            text = await self.transcripts.get()
+            yield stt.SpeechEvent(type=stt.SpeechEventType.START_OF_SPEECH)
+            yield stt.SpeechEvent(
+                type=stt.SpeechEventType.FINAL_TRANSCRIPT,
+                alternatives=[stt.SpeechData(language="zh", text=text)],
+            )
+            yield stt.SpeechEvent(type=stt.SpeechEventType.END_OF_SPEECH)
+
+
+@pytest.mark.parametrize("mode", ["direct", "tools", "interrupt"])
+async def test_scheduled_voice_turn_preserves_playback_and_private_tool_history(monkeypatch, mode):
+    calls, requests, handles, events = [], [], [], []
+    background, tool_started = asyncio.Event(), asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def analyze(name, snapshot, dependencies):
+        calls.append((name, snapshot.turn))
+        if name == "needs":
+            if mode == "direct" and snapshot.turn == 1:
+                await background.wait()
+            return Result(Needs((Change("预算", "150元"),)))
+        if name == "intent":
+            tool_started.set()
+            if mode == "interrupt":
+                try:
+                    await asyncio.Future()
+                finally:
+                    cancelled.set()
+            return Result(Intent(("内部意图",), False))
+        return Result(CommunicationState(("简短",)))
+
+    scheduler = CallScheduler("call", load_schedule("scheduling.example.yaml").plan, analyze,
+                              listeners={"events": events.append})
+    engine, output = _TestTTS(), _TestAudioOutput()
+    model = providers.build_llm("dashscope", {"DASHSCOPE_API_KEY": "test"})
+
+    @asynccontextmanager
+    async def chat(*, chat_ctx, tools, **kwargs):
+        requests.append((chat_ctx.copy(), llm.ToolContext(tools).parse_function_tools("openai")))
+        first = len(requests) == 1
+
+        async def stream():
+            if first and mode != "direct":
+                yield llm.ChatChunk(id="request", delta=llm.ChoiceDelta(
+                    content="内部说明", tool_calls=[
+                        llm.FunctionToolCall(call_id=f"c{i}", name=name, arguments="{}")
+                        for i, name in enumerate(["intent", "communication_state", "intent"])
+                    ],
+                ))
+            else:
+                yield llm.ChatChunk(id="answer", delta=llm.ChoiceDelta(content="收到。"))
+
+        yield stream()
+
+    monkeypatch.setattr(model, "chat", chat)
+    session = agents.AgentSession(
+        stt=providers.build_stt("dashscope", {"DASHSCOPE_API_KEY": "test"}),
+        tts=engine, llm=model,
+        turn_handling={"turn_detection": "stt", "preemptive_generation": {"enabled": False},
+                       "endpointing": {"min_delay": 0.0, "max_delay": 0.01}},
+    )
+    session.output.audio = output
+    session.on("speech_created", lambda event: handles.append(event.speech_handle))
+    agent = _ScheduledTestAgent(instructions="测试", synthesize=synthesize,
+                                wrap_output=wrap_output, scheduler=scheduler)
+    agent.transcripts = asyncio.Queue()
+    try:
+        await session.start(agent=agent)
+        agent.transcripts.put_nowait("预算改为150元")
+        if mode == "interrupt":
+            await asyncio.wait_for(tool_started.wait(), 2)
+            handles[0].interrupt()
+            await asyncio.wait_for(cancelled.wait(), 2)
+            assert not engine.segments
+        else:
+            await asyncio.wait_for(output.flushed.wait(), 2)
+            assert engine.segments == ["收到。"]
+            assert not background.is_set()
+            output.finish()
+        await asyncio.wait_for(handles[0].wait_for_playout(), 2)
+        assert len(requests) == (2 if mode == "tools" else 1)
+        assert [t["function"]["name"] for t in requests[0][1]] == ["intent", "communication_state"]
+        if mode == "tools":
+            ctx, tools = requests[1]
+            assert not tools
+            answers = [m for m in ctx.items if isinstance(m, llm.FunctionCallOutput)]
+            assert [m.call_id for m in answers] == ["c0", "c1", "c2"]
+            assert answers[0].output == answers[2].output
+            assert "内部意图" in answers[0].output and "简短" in answers[1].output
+            assert calls.count(("intent", 1)) == 1
+        background.set()
+        await asyncio.sleep(0)
+        agent.transcripts.put_nowait("就按刚才的")
+        await asyncio.wait_for(output.flushed.wait(), 2)
+        output.finish()
+        await asyncio.wait_for(handles[-1].wait_for_playout(), 2)
+        assert len(handles) == 2
+        assert [e.turn for e in events if e.kind == "user_turn"] == [1, 2]
+        assert calls.count(("needs", 1)) == calls.count(("needs", 2)) == 1
+        for history in (session.history, requests[-1][0]):
+            assert not any(isinstance(item, (llm.FunctionCall, llm.FunctionCallOutput))
+                           for item in history.items)
+            for item in history.messages():
+                assert "内部意图" not in (item.text_content or "")
+                assert "内部说明" not in (item.text_content or "")
+        assert not any("known_needs" in (item.text_content or "") for item in session.history.messages())
+        state = [item.text_content for item in requests[-1][0].messages()
+                 if item.role == "user" and "known_needs" in item.text_content]
+        assert bool(state) == (mode != "interrupt")
+    finally:
+        background.set()
+        await scheduler.close()
+        await session.aclose()
+
+
+async def test_scheduled_vad_cancel_stays_within_budget(monkeypatch, record_property):
+    detector = _TestVAD()
+    engine = _TestTTS(hold_synthesis=True)
+    output = _TestAudioOutput()
+    model = providers.build_llm("dashscope", {"DASHSCOPE_API_KEY": "test"})
+    analysis_cancelled = asyncio.Event()
+    llm_closed_at = None
+
+    async def analyze(name, snapshot, dependencies):
+        try:
+            await asyncio.Future()
+        finally:
+            analysis_cancelled.set()
+
+    @asynccontextmanager
+    async def chat(**kwargs):
+        nonlocal llm_closed_at
+
+        async def stream():
+            yield llm.ChatChunk(id="stream", delta=llm.ChoiceDelta(content="开头，尚未完成的尾段"))
+            await asyncio.Future()
+
+        try:
+            yield stream()
+        finally:
+            llm_closed_at = time.perf_counter()
+
+    monkeypatch.setattr(model, "chat", chat)
+    scheduler = CallScheduler("call", load_schedule("scheduling.example.yaml").plan, analyze)
+    session = agents.AgentSession(
+        stt=providers.build_stt("dashscope", {"DASHSCOPE_API_KEY": "test"}),
+        tts=engine, llm=model, vad=detector, aec_warmup_duration=None,
+        tts_text_transforms=["filter_emoji"],
+        turn_handling={
+            "turn_detection": "stt", "preemptive_generation": {"enabled": False},
+            "endpointing": {"min_delay": 0.0, "max_delay": 0.01},
+            "interruption": {"enabled": True, "mode": "vad", "min_duration": 0.2,
+                             "min_words": 0, "resume_false_interruption": False},
+        },
+    )
+    session.output.audio = output
+    agent = _ScheduledTestAgent(instructions="测试", synthesize=synthesize,
+                                wrap_output=wrap_output, scheduler=scheduler)
+    agent.transcripts = asyncio.Queue()
+    try:
+        await session.start(agent=agent)
+        agent.transcripts.put_nowait("继续讲")
+        await asyncio.wait_for(output.received.wait(), 2)
+        handle = session.current_speech
+        assert engine.segments == ["开头，"]
+        assert not analysis_cancelled.is_set() and llm_closed_at is None
+        detected = time.perf_counter()
+        detector.active_stream.speech_detected(0.224)
+        await asyncio.wait_for(handle.wait_for_playout(), 2)
+        await asyncio.wait_for(analysis_cancelled.wait(), 1)
+        assert handle.interrupted and not output.buffered
+        for label, ended in [
+            ("clear_audio", output.cleared_at), ("cancel_llm", llm_closed_at),
+            ("cancel_tts", engine.closed_at),
+        ]:
+            assert ended is not None and 0 <= ended - detected <= 0.050
+            record_property(f"{label}_ms", (ended - detected) * 1000)
+    finally:
+        await scheduler.close()
+        await session.aclose()
 
 
 async def test_playback_cannot_advance_beyond_delivered_audio(caplog):

@@ -15,7 +15,7 @@
    - `apps/` 下的一级目录及内部业务包必须按业务限界上下文命名（`call-control`、`voice-agent`、`dialer-console`），**严禁**出现 `java-control`、`python-agent`、`web` 等以技术栈/语言命名的目录或包。
 3. **领域层纯净性**：
    - `apps/call-control` 的 `domain` 层仅允许使用 JDK 标准库，不得引入 Spring 注解、JPA/MyBatis 实体注解、Jackson、LiveKit SDK 类或 HTTP DTO。外部集成一律通过端口与适配器放在 `infrastructure` 层。
-   - [语音代理](./architecture/voice-agent.md)沿用 `src/voice_agent/` 与 `tests/` 布局。`domain` 仅依赖标准库与领域包，`application` 仅依赖标准库与应用、领域包。LiveKit 接入放在 `interfaces`，供应商和音频出口放在 `infrastructure`。两侧不相互导入，由 `bootstrap` 装配。变更分层时检查 [ADR-002](./adr/002-voice-agent-ports.md) 和[架构测试](../apps/voice-agent/tests/architecture/test_dependencies.py)。
+   - [语音代理](./architecture/voice-agent.md)沿用 `src/voice_agent/` 与 `tests/` 布局。`domain` 仅依赖标准库与领域包，`application` 仅依赖标准库与应用、领域包。[可选调度](../apps/voice-agent/README.md#可选的主子智能体调度)规则在 `domain/scheduling`，每通电话的事件与任务由 `application/scheduling` 管理。LiveKit 回调与主模型工具在 `interfaces`，子模型适配器和音频出口在 `infrastructure`。两侧不相互导入，由 `bootstrap` 装配。变更分层时检查 [ADR-002](./adr/002-voice-agent-ports.md) 和[架构测试](../apps/voice-agent/tests/architecture/test_dependencies.py)。
 4. **SDD 规范驱动与活文档纪律**（完整规则见 [`doc-guidelines.md`](./doc-guidelines.md)）：
    - 动工前先阅读跨端契约 [`specs/contracts.md`](./specs/contracts.md) 与目标模块规约（[`specs/infra.md`](./specs/infra.md)、[`specs/call-control.md`](./specs/call-control.md)、[`specs/voice-agent.md`](./specs/voice-agent.md)、[`specs/dialer-console.md`](./specs/dialer-console.md)）。
    - 若需要修改 HTTP 字段、LiveKit Room Metadata 结构或实时字幕协议，**必须先更新 `specs/contracts.md`**，再同步修改关联端代码。

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 import logging
 import time
@@ -9,9 +10,15 @@ import time
 from livekit import agents
 from livekit.agents import llm, metrics
 
+from voice_agent.application.scheduling.events import RuntimeEvent
 from voice_agent.domain.conversation.call_script import CallScript
 
 logger = logging.getLogger(__name__)
+
+
+async def log_runtime_event(event: RuntimeEvent) -> None:
+    """调度通知只含标识、耗时、用量和错误类型。"""
+    await asyncio.to_thread(logger.info, "[Schedule] %s", event)
 
 
 @dataclass(slots=True)

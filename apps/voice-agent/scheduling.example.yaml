@@ -1,0 +1,29 @@
+# 调度计划示例。相对路径从 apps/voice-agent 解析，密钥只放在本地环境中。
+enabled: true
+models:
+  light: {provider: dashscope, model: qwen-flash}
+
+agents:
+  intent:
+    model: light
+    inference: {temperature: 0.1, max_output_tokens: 128}
+    result_scope: turn
+    on_demand: true
+
+  needs:
+    model: light
+    inference: {temperature: 0.1, max_output_tokens: 256}
+    result_scope: call
+    triggers:
+      - event: user_turn
+
+  communication_state:
+    model: light
+    inference: {temperature: 0.1, max_output_tokens: 128}
+    result_scope: call
+    triggers:
+      - event: round
+        every_turns: 3
+    on_demand: true
+    # 改为 [needs] 后，本轮沟通状态分析等待需求分析的结果。
+    depends_on: []

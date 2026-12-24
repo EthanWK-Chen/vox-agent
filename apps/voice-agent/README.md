@@ -29,6 +29,28 @@
 
 > **混搭示例**：若希望使用百炼 Paraformer + DeepSeek (`OPENAI_BASE_URL=https://api.deepseek.com/v1`) + 百炼 CosyVoice，可保持 `VOICE_AGENT_PROVIDER=dashscope`，并设置 `VOICE_AGENT_LLM_PROVIDER=openai`、`VOICE_AGENT_LLM_MODEL=deepseek-chat` 与 `OPENAI_API_KEY`。
 
+## 可选的主子智能体调度
+
+默认关闭。要在本地联调时启用，在仓库根目录的 `.env` 中设置下列路径，重启 Worker。相对路径从 `apps/voice-agent` 解析，也可以使用绝对路径。
+
+```dotenv
+VOICE_AGENT_SCHEDULE_PATH=scheduling.example.yaml
+```
+
+[示例配置](scheduling.example.yaml)使用百炼 `qwen-flash`，需要 `DASHSCOPE_API_KEY`。开启后会把客户定稿、必要的近期对话和已知需求等数据按角色发送给所选供应商，产生额外模型用量。主模型按原环境配置选择，需要支持工具调用。密钥只放在本地环境中。
+
+| 示例角色 | 触发方式 | 回复是否等待 |
+|---|---|---|
+| 需求分析 | 每个有效轮次 | 后台执行 |
+| 意图识别 | 主模型按需调用 | 调用时等待 |
+| 沟通状态分析 | 每 3 轮，或主模型按需调用 | 按需时等待，同轮共用结果 |
+
+复制示例为 `scheduling.local.yaml` 并将路径指向副本，即可单独调整角色的模型、温度、输出长度和依赖。将沟通状态的 `depends_on` 改为 `[needs]` 可使其等到本轮需求分析完成后再执行。修改后重启 Worker。未注册的角色、无效的触发条件和依赖环会在启动时被拒绝。
+
+启用时，主模型在有效发言确认后开始生成。同一轮最多发起一批工具调用，汇总后续答一次。可用 `[Schedule]` 日志检查实际调用、耗时和失败类型。移除路径或将 YAML 总开关设为 `enabled: false` 后重启，可恢复原语音管道。
+
+按需工具还必须在本轮满足依赖条件。启用调度时，百炼主模型请求显式传递 `VOICE_AGENT_LLM_TEMPERATURE`（默认 `0.6`）。各子模型的温度由 YAML 中的 `inference.temperature` 独立控制。
+
 ## 双向流式合成与字级回滚
 
 默认的 `dashscope` 预设使用 `cosyvoice-v3-flash` 和 `longanyang`，沿用 `DASHSCOPE_API_KEY`。每次播报只开启一个 WebSocket 合成任务，发送文本的同时接收 PCM 音频。普通文本块无需等待句末即可发送，同一块中的多个短句按标点分开发送。遇到 Markdown 标记时，过滤器会缓冲待解析的内容。其他供应商沿用按标点逐段合成的方式。
@@ -97,6 +119,8 @@ python -m uv run --directory apps/voice-agent voice-agent console
 
 ## 自动化测试
 
+[调度示例](scheduling.example.yaml)用于[配置校验](tests/application/test_schedule_config.py)和[模拟通话测试](tests/application/test_call_scheduler.py)。测试从模块目录解析相对路径，使用替身执行分析，无需模型密钥。示例文件本身不会改变 Worker 的启动行为。规则和结果有效期见[混合调度设计](../../docs/architecture/voice-agent.md#主子智能体混合调度设计)。
+
 在仓库根目录执行。测试目录 [tests/](tests/) 与 [src/](src/) 同级。第一条命令快速检查分层、领域和应用，第二条覆盖全部测试，包括 LiveKit 集成用例。
 
 ```powershell
@@ -105,6 +129,33 @@ python -m uv run --directory apps/voice-agent pytest -v
 ```
 
 已安装依赖的 Windows 环境也可在仓库根目录执行 `.\apps\voice-agent\.venv\Scripts\python.exe -m pytest apps/voice-agent/tests -v`。自动化检查的范围见[验证基线](../../docs/specs/voice-agent.md#四测试与验证基线)。
+
+### 百炼模型与合成联调
+
+[计时脚本](tests/integration/live_scheduling.py)需要本机配置 `DASHSCOPE_API_KEY`，会产生模型与语音合成费用。常规 pytest 不运行该脚本。在仓库根目录显式执行以下命令。
+
+```powershell
+python -m uv run --directory apps/voice-agent python tests/integration/live_scheduling.py --live
+```
+
+脚本使用[示例调度计划](scheduling.example.yaml)和百炼主模型、CosyVoice 各跑两组六轮固定中文话术。默认主模型为 `qwen-flash`，合成模型为 `cosyvoice-v3-flash`。不拨号，不读取客户录音，不播放或保存音频，不修改 Worker 配置。
+
+- `history` 组只用对话历史，`shared` 组补充通话记忆。两组都固定历史回复，在第 3 轮回答后才放行第 2 轮的预算修改。第 3 轮应能复述 150 元和千兆，第 5 轮应知道预算上限已取消。检查 `answer` 与子模型的 `data`，防止把预算当成报价或把询问当成重申。
+- 仅脚本在第 3、6 轮使用[百炼指定工具调用](https://help.aliyun.com/zh/model-studio/qwen-function-calling)，分别测试定轮复用和临时意图识别。正式会话仍由主模型自主选择。每轮检查 `main` 请求和 `sub` 实际执行次数。指定工具的轮次应有两次主请求，每种子任务最多执行一次。
+- `text_ms`、`audio_ms` 从客户定稿登记前计至首个回复文本、首个合成帧。按实际路径汇总 P50、P95（最近秩）和模型输入、输出 Token。样本很少，且两组顺序执行，结果受连接预热及供应商波动影响。浏览器实际首音另按[共享记忆对照测试](../../docs/architecture/voice-agent.md#共享记忆对照测试)测量。
+
+### 自主工具选择评测
+
+在同一脚本上加 `--autonomous` 可独立评估主模型的选择。下列命令调用百炼文本模型，会产生费用。去掉 `--text-only` 可额外调用 CosyVoice 测量合成首帧。
+
+```powershell
+python -m uv run --directory apps/voice-agent python tests/integration/live_scheduling.py --live --autonomous --text-only
+```
+
+此模式使用 6 通独立模拟通话，每通 3 轮。前 12 条为提示词调整样本，后 6 条为单独保留的复验样本。所有首次主请求均保留自动选择，预期动作在本通话结束后参与评分。每轮使用固定的前文，不用上一次生成的回复替换测试历史。
+
+- `expected` 是评审建议的工具集合，空数组表示直答。`missing` 和 `extra` 分别列出漏选和多选的工具。后台的 `needs`、定轮自动分析和直答后忽略的工具请求都不算主动调用。还需核对 `utterance`、`answer` 和 `sub`，确认是否解决了客户问题。
+- 工具续答时，`decision_ms` 计至首次主请求结束，`wait_ms` 为等待所需分析及组装结果的时间，`resume_ms` 从第二次主请求开始计至首个回复文本。定轮复用时，分析总耗时和主模型实际等待时间不同。
 
 ## 插话、断句与上下文回滚验证
 
