@@ -17,7 +17,10 @@ def test_example_resolves_per_node_options_and_relative_path(monkeypatch, tmp_pa
     assert config.plan.select(EventKind.USER_TURN) == ("needs",)
     assert not config.plan.select(EventKind.ROUND, turn=2)
     assert config.plan.select(EventKind.ROUND, turn=3) == ("communication_state",)
-    assert config.models["intent"].max_output_tokens == 128
+    assert config.models["intent"].max_output_tokens == 64
+    assert config.models["intent"].temperature == 0.0
+    assert config.models["communication_state"].max_output_tokens == 80
+    assert not any(r.prefetch for r in config.plan.rules.values())
     assert config.models["needs"].max_output_tokens == 256
     assert config.models["needs"].temperature == 0.1
     assert not config.plan.periods
@@ -70,8 +73,11 @@ agents:
     ("intent:", "typo:", "agents.typo"),
     ("result_scope: turn", "result_scope: call", "agents.intent.result_scope"),
     ("on_demand: true", "typo: true", "agents.intent.typo"),
-    ("temperature: 0.1", "temperature: .nan", "agents.intent.inference.temperature"),
-    ("max_output_tokens: 128", "max_output_tokens: true", "max_output_tokens"),
+    ("temperature: 0.0", "temperature: .nan", "agents.intent.inference.temperature"),
+    ("max_output_tokens: 64", "max_output_tokens: true", "max_output_tokens"),
+    ("prefetch: false", "prefetch: 'true'", "agents.intent.prefetch"),
+    ("prefetch: false", "prefetch: true\n    depends_on: [needs]", "agents.intent.prefetch"),
+    ("needs:\n", "needs:\n    prefetch: true\n", "agents.needs.prefetch"),
     ("event: user_turn", "event: agent_started", "agents.needs.triggers[0].event"),
     ("event: user_turn", "event: connected", "unsupported connected"),
     ("every_turns: 3", "every_turns: 0", "agents.communication_state.triggers[0].every_turns"),
@@ -87,6 +93,14 @@ def test_invalid_config_is_rejected_before_dispatch(fragment, replacement, error
     with pytest.raises(ValueError) as exc:
         parse_schedule(text)
     assert error in str(exc.value)
+
+
+def test_prefetch_is_opt_in_for_independent_tools():
+    text = EXAMPLE.read_text(encoding="utf-8").replace("prefetch: false", "prefetch: true")
+    config = parse_schedule(text)
+    assert {r.name for r in config.plan.rules.values() if r.prefetch} == {"intent", "communication_state"}
+    with pytest.raises(ValueError, match="agents.intent.prefetch"):
+        parse_schedule(text.replace("on_demand: true", "on_demand: false", 1))
 
 
 def test_disabled_dependency_and_indirect_cycle_are_rejected():

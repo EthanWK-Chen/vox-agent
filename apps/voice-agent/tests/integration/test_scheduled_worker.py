@@ -14,7 +14,8 @@ from voice_agent.bootstrap import pipeline, providers, worker
 from voice_agent.bootstrap.scheduling import load_schedule
 
 
-async def test_scheduled_dashscope_temperature_reaches_streaming_api_without_mutating_options():
+@pytest.fixture
+def empty_response():
     class EmptyResponse:
         async def __aenter__(self):
             return self
@@ -28,11 +29,15 @@ async def test_scheduled_dashscope_temperature_reaches_streaming_api_without_mut
         async def __anext__(self):
             raise StopAsyncIteration
 
+    return EmptyResponse()
+
+
+async def test_scheduled_dashscope_temperature_reaches_streaming_api_without_mutating_options(empty_response):
     env = {"DASHSCOPE_API_KEY": "test", "VOICE_AGENT_LLM_TEMPERATURE": "0.35"}
     baseline = providers.build_llm("dashscope", env)
     model = providers.build_llm("dashscope", env, scheduling=True)
     assert type(baseline) is aliyun.LLM
-    create = AsyncMock(return_value=EmptyResponse())
+    create = AsyncMock(return_value=empty_response)
     model._client.chat.completions.create = create
     try:
         extra = {"max_tokens": 45}
@@ -44,6 +49,33 @@ async def test_scheduled_dashscope_temperature_reaches_streaming_api_without_mut
         assert create.call_args_list[0].kwargs["max_tokens"] == 45
     finally:
         await baseline.aclose()
+        await model.aclose()
+
+
+async def test_dashscope_allows_a_batch_only_for_multiple_automatic_tools(empty_response):
+    @llm.function_tool
+    async def first() -> None:
+        """First analysis."""
+
+    @llm.function_tool
+    async def second() -> None:
+        """Second analysis."""
+
+    model = providers.build_llm("dashscope", {"DASHSCOPE_API_KEY": "test"}, scheduling=True)
+    create = AsyncMock(return_value=empty_response)
+    model._client.chat.completions.create = create
+    try:
+        for tools, options, expected in [
+            ([first, second], {"tool_choice": "auto"}, True),
+            ([first, second], {"tool_choice": "auto", "parallel_tool_calls": False}, False),
+            ([first, second], {"tool_choice": "required"}, None),
+            ([first], {"tool_choice": "auto"}, None),
+            ([], {}, None),
+        ]:
+            async with model.chat(chat_ctx=llm.ChatContext(), tools=tools, **options) as chunks:
+                assert [chunk async for chunk in chunks] == []
+            assert create.call_args.kwargs.get("parallel_tool_calls") is expected
+    finally:
         await model.aclose()
 
 
@@ -86,6 +118,7 @@ async def test_preemptive_generation_switch_only_applies_when_enabled(monkeypatc
         monkeypatch.setattr(providers, name, lambda *a, **kw: None)
     session = pipeline.create_agent_session(env={}, scheduling=scheduling)
     assert session.options.preemptive_generation["enabled"] is (not scheduling)
+    assert session.turn_detection.model == "turn-detector-v1-mini"
     await session.aclose()
 
 

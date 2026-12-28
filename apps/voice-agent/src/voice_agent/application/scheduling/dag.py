@@ -31,15 +31,33 @@ class DagRun:
         self._on_result = on_result
         self._on_submit = on_submit
         self._tasks: dict[str, asyncio.Task[Analysis | None]] = {}
+        self._unclaimed: set[str] = set()
         self._cancelled = False
 
     def __contains__(self, name: str) -> bool:
         return name in self._tasks
 
+    def prefetch(self) -> None:
+        # 自动任务和已经提交的前置任务始终按正常路径交付。
+        if self._cancelled:
+            raise asyncio.CancelledError
+        for name, rule in self._plan.rules.items():
+            if not rule.prefetch or name in self._tasks:
+                continue
+            self._unclaimed.add(name)
+            self._tasks[name] = asyncio.create_task(self._execute(name, {}))
+
     def submit(self, name: str) -> asyncio.Task[Analysis | None]:
         """同一实例内快照和每个直接前置的结果固定，按节点复用成功、失败及在途任务。"""
         if self._cancelled:
             raise asyncio.CancelledError
+        if name in self._unclaimed:
+            self._unclaimed.remove(name)
+            if self._on_submit is not None:
+                self._on_submit(name)
+            task = self._tasks[name]
+            if task.done():
+                self._on_result(name, task.result())
         if name not in self._tasks:
             parents = {key: self.submit(key) for key in self._plan.rules[name].depends_on}
             if self._on_submit is not None:
@@ -83,7 +101,8 @@ class DagRun:
                 "agent_failed", turn, task_id, agent=name,
                 elapsed_ms=int((time.monotonic() - started) * 1000), error=type(exc).__name__,
             )
-            self._on_result(name, None)
+            if name not in self._unclaimed:
+                self._on_result(name, None)
             return None
         if self._cancelled:
             raise asyncio.CancelledError
@@ -92,7 +111,8 @@ class DagRun:
             elapsed_ms=int((time.monotonic() - started) * 1000),
             input_tokens=result.input_tokens, output_tokens=result.output_tokens,
         )
-        self._on_result(name, result.analysis)
+        if name not in self._unclaimed:
+            self._on_result(name, result.analysis)
         return result.analysis
 
     def cancel(self) -> None:

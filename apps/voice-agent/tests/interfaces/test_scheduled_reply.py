@@ -1,6 +1,6 @@
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 from livekit import agents
 from livekit.agents import llm
@@ -71,6 +71,36 @@ async def test_tool_list_and_instructions_only_reference_available_roles():
         await scheduler.close()
 
 
+@pytest.mark.parametrize("selected", ["intent", "communication_state"])
+async def test_resume_only_guides_the_selected_role_without_an_original_system_message(selected):
+    async def analyze(name, snapshot, dependencies):
+        return Result(Intent((), True) if name == "intent" else CommunicationState(None))
+
+    rules = {name: Rule(name, on_demand=True) for name in ("intent", "communication_state")}
+    scheduler = CallScheduler("call", Plan(rules), analyze)
+    replies, ctx, _ = begin(scheduler)
+    ctx.items.pop(0)
+    requests = []
+
+    async def stream(context, tools, settings):
+        requests.append(context)
+        if tools:
+            call = llm.FunctionToolCall(name=selected, call_id="only", arguments="{}")
+            yield llm.ChatChunk(id="batch", delta=llm.ChoiceDelta(tool_calls=[call]))
+        else:
+            yield "好的。"
+
+    try:
+        assert [text async for text in replies.generate(ctx, stream)] == ["好的。"]
+        first, second = (request.messages()[0].text_content for request in requests)
+        assert "intent" in first and "communication_state" in first
+        assert ("请客户澄清" in second) == (selected == "intent")
+        assert ("如何讲解" in second) == (selected == "communication_state")
+        assert [m.role for m in ctx.messages()] == ["user"]
+    finally:
+        await scheduler.close()
+
+
 @pytest.mark.parametrize("failed", [set(), {"intent"}, {"intent", "communication_state"}])
 async def test_batch_waits_for_requested_roles_only_and_cannot_start_third_request(failed):
     pending = asyncio.Event()
@@ -109,15 +139,52 @@ async def test_batch_waits_for_requested_roles_only_and_cannot_start_third_reque
         assert not pending.is_set()
         assert len(ctx.items) == 2
         assert ctx.items[0].text_content == "测试"
+        initial = to_chat_ctx(requests[0][0], "test")
         wire = to_chat_ctx(requests[1][0], "test")
-        assert [t["id"] for t in wire[-3]["tool_calls"]] == ["first", "second"]
-        assert [m["tool_call_id"] for m in wire[-2:]] == ["first", "second"]
+        assert initial[0]["content"].startswith("测试")
+        assert wire[0]["content"].startswith("测试")
+        assert initial[1:] == wire[1:-4]
+        assert wire[-1]["role"] == "user" and wire[-1]["content"].endswith(initial[-1]["content"])
+        assert "说明讲法并追问业务选择" in wire[-1]["content"]
+        assert "今天没空" not in wire[0]["content"]
+        assert "赶时间" not in wire[0]["content"]
+        for role in ("intent", "communication_state"):
+            assert role in initial[0]["content"]
+            assert role not in wire[0]["content"]
+        assert "needs" not in initial[0]["content"]
+        assert [t["id"] for t in wire[-4]["tool_calls"]] == ["first", "second"]
+        assert [m["tool_call_id"] for m in wire[-3:-1]] == ["first", "second"]
         results = [item for item in requests[1][0].items if isinstance(item, llm.FunctionCallOutput)]
         assert {item.name for item in results if item.is_error} == failed
         for item in results:
             assert (item.output == "分析不可用") == (item.name in failed)
         assert "private failure" not in repr(wire)
         handle.add_done_callback.call_args.args[0](handle)
+    finally:
+        await scheduler.close()
+
+
+async def test_invalid_tool_arguments_do_not_inject_a_role_into_the_reply():
+    analyze = AsyncMock()
+    rule = Rule("intent", on_demand=True)
+    scheduler = CallScheduler("test", Plan({rule.name: rule}), analyze)
+    replies, ctx, _ = begin(scheduler)
+
+    async def stream(context, tools, settings):
+        if tools:
+            invalid = llm.FunctionToolCall(name="intent", call_id="bad", arguments='{"text":"伪造原话"}')
+            yield llm.ChatChunk(id="batch", delta=llm.ChoiceDelta(tool_calls=[invalid]))
+        else:
+            wire = to_chat_ctx(context, "test")
+            assert "伪造原话" not in repr(wire)
+            assert "请客户澄清" not in wire[0]["content"]
+            assert wire[-2]["content"] == "分析不可用"
+            assert wire[-1]["content"].endswith("今天没空")
+            yield "好的。"
+
+    try:
+        assert [text async for text in replies.generate(ctx, stream)] == ["好的。"]
+        analyze.assert_not_awaited()
     finally:
         await scheduler.close()
 

@@ -25,6 +25,82 @@ async def unused(*args):
     raise AssertionError("unexpected analysis")
 
 
+@pytest.mark.parametrize("timing", ["before", "during", "ignored", "automatic", "failed"])
+async def test_prefetched_analysis_is_only_committed_when_used(timing):
+    started, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    calls = Counter()
+    state = CommunicationState(("分步讲",))
+
+    async def analyze(name, snapshot, dependencies):
+        calls[snapshot.turn] += 1
+        started.set()
+        await release.wait()
+        finished.set()
+        if timing == "failed":
+            raise ValueError("invalid")
+        return Result(state)
+
+    name = "communication_state"
+    triggers = (Trigger(EventKind.ROUND, 1),) if timing == "automatic" else ()
+    rule = Rule(name, triggers, on_demand=True, prefetch=True)
+    call = CallScheduler("call", plan(rule), analyze)
+    try:
+        async with asyncio.timeout(2):
+            reply = call.begin("first", "详细一点")
+            await started.wait()
+            if timing == "during":
+                waiter = asyncio.create_task(reply.request([name, name]))
+                await asyncio.sleep(0)
+                assert not waiter.done()
+            release.set()
+            await finished.wait()
+            if timing == "during":
+                assert await waiter == [state, state]
+            elif timing in ("before", "failed"):
+                result = None if timing == "failed" else state
+                assert await reply.request([name, name]) == [result, result]
+            call.finish("first", interrupted=False)
+            assert calls[1] == 1
+            snapshot = call.begin("next", "好").snapshot
+            assert snapshot.signals == (() if timing in ("ignored", "failed") else state.signals)
+    finally:
+        await call.close()
+
+
+async def test_prefetch_used_as_dependency_and_interrupt_do_not_leak_results():
+    started, cancelled = asyncio.Event(), asyncio.Event()
+    calls = Counter()
+
+    async def analyze(name, snapshot, dependencies):
+        calls[name] += 1
+        if name == "communication_state":
+            return Result(CommunicationState(("赶时间",)))
+        assert dependencies["communication_state"].signals == ("赶时间",)
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    call = CallScheduler("call", plan(
+        Rule("communication_state", on_demand=True, prefetch=True),
+        Rule("intent", on_demand=True, depends_on=("communication_state",)),
+    ), analyze)
+    try:
+        async with asyncio.timeout(2):
+            reply = call.begin("one", "先等等")
+            waiter = asyncio.create_task(reply.request(["intent"]))
+            await started.wait()
+            call.finish("one", interrupted=True)
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+            await cancelled.wait()
+            assert calls["communication_state"] == 1
+            assert call.begin("two", "继续").snapshot.signals == ()
+    finally:
+        await call.close()
+
+
 async def test_first_message_connects_and_duplicate_events_do_not_count(caplog):
     events = []
 

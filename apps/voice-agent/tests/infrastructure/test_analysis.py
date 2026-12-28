@@ -138,6 +138,23 @@ async def test_http_adapter_sends_no_tools_and_rejects_truncation_even_with_pars
         await analyze("needs", snapshot(), {})
 
 
+async def test_analysis_omits_empty_context_and_preserves_exact_utterance():
+    http = MagicMock()
+    response = http.post.return_value.__aenter__.return_value
+    response.raise_for_status = MagicMock()
+    response.json = AsyncMock(return_value={"choices": [
+        {"finish_reason": "stop", "message": {"content": '{"signals":null}'}}
+    ]})
+    analyze = ModelAnalyzer(http, analysis_endpoints(
+        load_schedule("scheduling.example.yaml").models, {"DASHSCOPE_API_KEY": "test"},
+    ))
+    current = Message("one", "user", "慢 一点")
+    await analyze("communication_state", CallMemory().snapshot(1, current), {})
+    body = http.post.call_args.kwargs["json"]
+    assert body["messages"][1]["content"] == '{"utterance":"慢 一点"}'
+    assert body["max_tokens"] == 80
+
+
 async def test_recovery_requires_sources_but_does_not_leak_them_into_next_normal_request():
     http = MagicMock()
     response = http.post.return_value.__aenter__.return_value

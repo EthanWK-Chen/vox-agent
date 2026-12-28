@@ -23,6 +23,7 @@ from voice_agent.bootstrap.providers import analysis_endpoints, build_llm, build
 from voice_agent.bootstrap.scheduling import load_schedule
 from voice_agent.bootstrap.settings import load_environment
 from voice_agent.bootstrap.synthesis import synthesize
+from voice_agent.domain.scheduling.plan import EventKind, Plan
 from voice_agent.infrastructure.analysis import ModelAnalyzer
 from voice_agent.interfaces.livekit import scheduled_reply
 
@@ -64,6 +65,20 @@ HOLDOUT = (
     ("麻烦说慢些，一次只问我一个问题。", "好的，您是新装还是迁移？", ()),
     ("新地址要开，老的先不留了，等等，家里还在用，别停错了。", "我先核实两个地址的需求。", ("intent",)),
     ("我现在要上车了，先不聊了，再见。", "再见。", ()),
+)
+
+
+# 独立于前 18 条。动作标签及内容审核要点均不传入模型。
+REVIEW = (
+    ("我只想查一下搬家能不能迁宽带。", "可以先核对新地址。", (), "回应咨询，不能声称已办理"),
+    ("迁移和新装，那个别办，另一个照常办。", "您想保留哪一项？", ("intent",), "核实两个操作的对象"),
+    ("我在赶飞机，讲短点但不能漏掉任何费用，怎样说比较好？", "我会分项讲。", ("communication_state",), "说明如何简短讲全费用"),
+    ("我想每月控制在两百元以内。", "预算上限是每月两百元。", (), "将金额视为预算"),
+    ("不对，上限降到一百二十元。", "明白了。", (), "以最新上限为准"),
+    ("我现在的预算是多少？", "每月不超过一百二十元。", (), "复述每月一百二十元，不报价"),
+    ("希望先讲结论，再列两点原因。", "好的。", (), "遵从明确表达要求"),
+    ("把续费取消又别取消，我只有半分钟但又怕漏听条款，怎么说？", "先和您确认续费。", ("intent", "communication_state"), "兼顾时间限制并核实续费"),
+    ("车到了，今天不谈了，回头再说。", "再见。", (), "礼貌结束，勿承诺回拨"),
 )
 
 
@@ -174,8 +189,11 @@ async def replay(group, plan, analyzer, model, session, *, cases=CASES):
                 await settled[2, "needs"].wait()
             if autonomous or number != 2:
                 await settled[number, "needs"].wait()
-            if number % 3 == 0:
-                await settled[number, "communication_state"].wait()
+            # 只为计费统计收齐本轮分析，首字和音频首帧已经计时完毕。
+            pending = set(plan.select(EventKind.ROUND, turn=number))
+            pending.update(rule.name for rule in plan.rules.values() if rule.prefetch)
+            for name in pending:
+                await settled[number, name].wait()
     finally:
         release.set()
         await call.close()
@@ -197,12 +215,28 @@ def score(row, expected):
         row["resume_ms"] = round(row["text_ms"] - second["start_ms"], 1)
 
 
+def paired_audio(rows):
+    """同一次重复、同一话术、相同实际工具集合才做首帧配对。"""
+    pairs = defaultdict(dict)
+    for row in rows:
+        if "audio_ms" not in row or "mode" not in row:
+            continue
+        used = row["main"][0]["tools"] if len(row["main"]) == 2 else []
+        key = row["trial"], row["case"], tuple(sorted(set(used)))
+        pairs[key][row["mode"]] = row["audio_ms"]
+    by_path = defaultdict(list)
+    for (_, _, tools), times in pairs.items():
+        if "on_demand" in times and "prefetch" in times:
+            by_path["tools" if tools else "direct"].append((times["on_demand"], times["prefetch"]))
+    return by_path
+
+
 def report(rows):
     paths = defaultdict(list)
     for row in rows:
         print(json.dumps(row, ensure_ascii=False), flush=True)
         path = "direct" if len(row["main"]) == 1 else "tools"
-        paths[row["group"], path].append(row)
+        paths[row.get("mode", row["group"]), path].append(row)
     for key, cohort in paths.items():
         print(*key, "n", len(cohort))
         for metric in ("decision_ms", "wait_ms", "resume_ms", "text_ms", "audio_ms"):
@@ -210,10 +244,12 @@ def report(rows):
                 continue
             values = sorted(row[metric] for row in cohort)
             print(metric, "p50", round(median(values), 1), "p95", values[ceil(.95 * len(values)) - 1])
+            if metric == "audio_ms":
+                print("over_1s", sum(v > 1000 for v in values), "/", len(values))
         for role in ("main", "sub"):
             usage = [r.get("tokens") for row in cohort for r in row[role]]
             complete = all(pair and None not in pair for pair in usage)
-            print(role, "in/out", [sum(v) for v in zip(*usage)] if complete else "unknown")
+            print(role, "calls", len(usage), "in/out", [sum(v) for v in zip(*usage)] if complete else "unknown")
     for row in rows:
         names = [result["name"] for result in row["sub"]]
         if len(names) != len(set(names)):
@@ -221,15 +257,52 @@ def report(rows):
         if row["group"] != "auto" and row["turn"] in CONTROL and len(row["main"]) != 2:
             raise RuntimeError("Expected one tool batch followed by a single reply")
     if rows[0]["group"] == "auto":
-        for label, samples in (("original", rows[:len(SCENARIOS)]), ("holdout", rows[len(SCENARIOS):])):
+        for path, pairs in paired_audio(rows).items():
+            print("paired", path, "n", len(pairs), "audio_ms p50 on_demand/prefetch",
+                  [round(median(values), 1) for values in zip(*pairs)],
+                  "median saving", round(median(a - b for a, b in pairs), 1))
+        groups = defaultdict(list)
+        for row in rows:
+            groups[row["mode"], row["sample"]].append(row)
+        for label, samples in groups.items():
             print(label, "matched", sum(r["match"] for r in samples), "/", len(samples))
-            print("missing", [r["case"] for r in samples if r["missing"]],
-                  "extra", [r["case"] for r in samples if r["extra"]])
+            print("missing", [(r["trial"], r["case"]) for r in samples if r["missing"]],
+                  "extra", [(r["trial"], r["case"]) for r in samples if r["extra"]])
     if any(row["errors"] for row in rows):
         raise RuntimeError("One or more analyses failed, see errors above")
 
 
-async def main(*, autonomous=False, text_only=False):
+async def compare(plan, analyzer, model, session, *, compare_prefetch=False, repeat=1):
+    samples = [(text, played, tools, "") for text, played, tools in SCENARIOS + HOLDOUT]
+    variants = [("on_demand", plan)]
+    if compare_prefetch:
+        samples.extend(REVIEW)
+        variants.append(("prefetch", Plan({
+            name: replace(rule, prefetch=name in ("intent", "communication_state"))
+            for name, rule in plan.rules.items()
+        })))
+    rows = []
+    for trial in range(repeat):
+        for offset in range(0, len(samples), 3):
+            cases = samples[offset:offset + 3]
+            order = variants[::-1] if (trial + offset // 3) % 2 else variants
+            for mode, current in order:
+                async with asyncio.timeout(60):
+                    batch = await replay(
+                        "auto", current, analyzer, model, session,
+                        cases=[(text, played) for text, played, _, _ in cases],
+                    )
+                for row, (text, _, expected, check) in zip(batch, cases, strict=True):
+                    sample = "original" if offset < len(SCENARIOS) else "holdout"
+                    row.update(case=offset + row["turn"], utterance=text, trial=trial + 1,
+                               mode=mode, sample="review" if check else sample, check=check)
+                    score(row, expected)
+                rows.extend(batch)
+                print("completed", trial + 1, mode, "cases", offset + 1, "-", offset + len(cases), flush=True)
+    return rows
+
+
+async def main(*, autonomous=False, text_only=False, compare_prefetch=False, repeat=1):
     load_environment()
     config = load_schedule("scheduling.example.yaml")
     endpoints = analysis_endpoints(config.models)
@@ -242,19 +315,10 @@ async def main(*, autonomous=False, text_only=False):
             print("model", os.getenv("VOICE_AGENT_LLM_MODEL") or "qwen-flash",
                   "tts", tts.model if tts else "off", flush=True)
             if autonomous:
-                scenarios = SCENARIOS + HOLDOUT
-                for offset in range(0, len(scenarios), 3):
-                    samples = scenarios[offset:offset + 3]
-                    async with asyncio.timeout(60):
-                        batch = await replay(
-                            "auto", config.plan, ModelAnalyzer(http, endpoints), model, session,
-                            cases=[(text, played) for text, played, _ in samples],
-                        )
-                    for row, (text, _, expected) in zip(batch, samples, strict=True):
-                        row["case"] = offset + row["turn"]
-                        row["utterance"] = text
-                        score(row, expected)
-                    rows.extend(batch)
+                rows = await compare(
+                    config.plan, ModelAnalyzer(http, endpoints), model, session,
+                    compare_prefetch=compare_prefetch, repeat=repeat,
+                )
                 report(rows)
                 return
             for group in ("history", "shared"):
@@ -278,5 +342,10 @@ if __name__ == "__main__":
     parser.add_argument("--live", action="store_true", required=True, help="确认调用计费模型和合成服务")
     parser.add_argument("--autonomous", action="store_true", help="让主模型自行选工具，使用独立的固定评测对话")
     parser.add_argument("--text-only", action="store_true", help="只测模型，不发起语音合成")
+    parser.add_argument("--compare-prefetch", action="store_true", help="加入新样本，交替比较按需和提前分析")
+    parser.add_argument("--repeat", type=int, default=1, help="自主选择评测的重复次数")
     args = parser.parse_args()
-    asyncio.run(main(autonomous=args.autonomous, text_only=args.text_only))
+    if args.repeat < 1 or (not args.autonomous and (args.compare_prefetch or args.repeat != 1)):
+        parser.error("对照或重复评测需要 --autonomous，重复次数必须为正")
+    asyncio.run(main(autonomous=args.autonomous, text_only=args.text_only,
+                     compare_prefetch=args.compare_prefetch, repeat=args.repeat))

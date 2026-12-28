@@ -14,13 +14,14 @@ from voice_agent.domain.scheduling.plan import EventKind, Plan, Rule, Trigger
 class Capability:
     scope: str
     events: frozenset[EventKind] = frozenset({EventKind.USER_TURN, EventKind.ROUND})
+    can_prefetch: bool = False
 
 
 # 三种通用分析均需要非空的客户定稿。其他生命周期事件可绑定支持无发言输入的能力。
 CAPABILITIES = MappingProxyType({
-    "intent": Capability("turn"),
+    "intent": Capability("turn", can_prefetch=True),
     "needs": Capability("call"),
-    "communication_state": Capability("call"),
+    "communication_state": Capability("call", can_prefetch=True),
 })
 
 
@@ -113,7 +114,7 @@ def _inference(base: ModelConfig, entry: object, path: str) -> ModelConfig:
 
 
 _NODE_FIELDS = {
-    "model", "enabled", "inference", "result_scope", "triggers", "on_demand", "depends_on",
+    "model", "enabled", "inference", "result_scope", "triggers", "on_demand", "depends_on", "prefetch",
 }
 
 
@@ -160,8 +161,12 @@ def parse_schedule(
         for index, binding in enumerate(bindings):
             if binding.kind not in capability.events:
                 raise ValueError(f"{path}.triggers[{index}].event: unsupported {binding.kind}")
+        prefetch = _flag(node.get("prefetch", False), f"{path}.prefetch")
+        if prefetch and not capability.can_prefetch:
+            raise ValueError(f"{path}.prefetch: unsupported for this agent")
         rules[name] = Rule(
             name=name,
+            prefetch=prefetch,
             triggers=bindings,
             on_demand=_flag(node.get("on_demand", False), f"{path}.on_demand"),
             depends_on=tuple(_text(p, f"{path}.depends_on") for p in parents),

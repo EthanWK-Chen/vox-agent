@@ -54,6 +54,7 @@ class SessionTelemetryTracker:
         now = time.monotonic()
         if ev.new_state == "speaking":
             self._speech_started_at = now
+            self._speech_ended_at = None
             self._awaiting_agent_reply = False
             logger.info("[VAD] 用户语音开始 | room=%s", self.room_name)
         elif ev.old_state == "speaking" and ev.new_state != "speaking":
@@ -77,12 +78,12 @@ class SessionTelemetryTracker:
         if ev.is_final:
             now = time.monotonic()
             since_vad_end_ms = (
-                (now - self._speech_ended_at) * 1000.0
+                f"{(now - self._speech_ended_at) * 1000.0:.1f}"
                 if self._speech_ended_at is not None
-                else 0.0
+                else "n/a"
             )
             logger.info(
-                "[ASR] 识别最终文本 | room=%s elapsed_since_vad_end_ms=%.1f text=%r",
+                "[ASR] 识别最终文本 | room=%s elapsed_since_vad_end_ms=%s text=%r",
                 self.room_name,
                 since_vad_end_ms,
                 text,

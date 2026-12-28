@@ -27,6 +27,13 @@ class _TestVADStream(vad.VADStream):
     async def _main_task(self) -> None:
         await asyncio.Future()
 
+    def boundary(self, kind: vad.VADEventType) -> None:
+        ended = kind == vad.VADEventType.END_OF_SPEECH
+        self._event_ch.send_nowait(vad.VADEvent(
+            type=kind, samples_index=16000, timestamp=1.0, speaking=not ended,
+            speech_duration=1.0 if ended else 0.0, silence_duration=0.25 if ended else 0.0,
+        ))
+
     def speech_detected(self, duration: float) -> None:
         self._event_ch.send_nowait(
             vad.VADEvent(
@@ -167,6 +174,64 @@ class _ScheduledTestAgent(SpeechAgent):
                 alternatives=[stt.SpeechData(language="zh", text=text)],
             )
             yield stt.SpeechEvent(type=stt.SpeechEventType.END_OF_SPEECH)
+
+
+async def test_early_final_and_late_tail_schedule_one_complete_turn(monkeypatch):
+    detector = _TestVAD()
+    committed = asyncio.Queue()
+    changes = asyncio.Queue()
+    finals = asyncio.Queue()
+    requests = []
+
+    async def analyze(name, snapshot, dependencies):
+        requests.append((name, snapshot.turn, snapshot.current.text))
+        return Result(Needs(()))
+
+    class Capture(_ScheduledTestAgent):
+        async def on_user_turn_completed(self, turn_ctx, new_message):
+            await super().on_user_turn_completed(turn_ctx, new_message)
+            committed.put_nowait(new_message.text_content)
+            raise agents.StopResponse()
+
+    monkeypatch.setattr(providers, "build_llm", lambda *a, **kw: None)
+    monkeypatch.setattr(providers, "build_tts", lambda *a, **kw: _TestTTS())
+    scheduler = CallScheduler("call", load_schedule("scheduling.example.yaml").plan, analyze)
+    session = pipeline.create_agent_session(
+        vad_instance=detector, env={"DASHSCOPE_API_KEY": "test"}, scheduling=True,
+    )
+    session.output.audio = _TestAudioOutput()
+    session.on("user_state_changed", lambda ev: changes.put_nowait(ev.new_state))
+    session.on("user_input_transcribed", lambda ev: finals.put_nowait(ev.transcript))
+    agent = Capture(instructions="测试", synthesize=synthesize, wrap_output=wrap_output, scheduler=scheduler)
+    agent.transcripts = asyncio.Queue()
+    try:
+        async with asyncio.timeout(6):
+            await session.start(agent=agent)
+            detector.active_stream.boundary(vad.VADEventType.START_OF_SPEECH)
+            assert await changes.get() == "speaking"
+            agent.transcripts.put_nowait("预算上限取消吧。")
+            await finals.get()
+            assert session.options.endpointing["min_delay"] == 0.65
+            detector.active_stream.boundary(vad.VADEventType.END_OF_SPEECH)
+            assert await changes.get() == "listening"
+            # 模拟最后一段在 VAD 静音门槛之后 345 ms 到达。
+            await asyncio.sleep(0.345)
+            assert not requests and committed.empty()
+            agent.transcripts.put_nowait("但是网速还是要千兆。")
+            assert (await committed.get()).replace(" ", "") == "预算上限取消吧。但是网速还是要千兆。"
+            detector.active_stream.boundary(vad.VADEventType.START_OF_SPEECH)
+            assert await changes.get() == "speaking"
+            assert session.options.endpointing["min_delay"] == 0.2
+            detector.active_stream.boundary(vad.VADEventType.END_OF_SPEECH)
+            assert await changes.get() == "listening"
+            agent.transcripts.put_nowait("还有预算限制吗？")
+            assert await committed.get() == "还有预算限制吗？"
+            await asyncio.sleep(0)
+            assert [(name, turn) for name, turn, _ in requests] == [("needs", 1), ("needs", 2)]
+            assert requests[0][2].replace(" ", "") == "预算上限取消吧。但是网速还是要千兆。"
+    finally:
+        await session.aclose()
+        await scheduler.close()
 
 
 @pytest.mark.parametrize("mode", ["direct", "tools", "interrupt"])

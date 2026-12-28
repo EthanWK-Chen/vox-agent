@@ -1,6 +1,7 @@
 """环境加载、供应商预设与轮次参数。"""
 
 from dataclasses import dataclass
+import math
 import os
 from pathlib import Path
 from typing import Mapping
@@ -50,6 +51,7 @@ class PipelineConfig:
     vad_activation_threshold: float = 0.5
     min_endpointing_delay: float = 0.2
     max_endpointing_delay: float = 0.8
+    early_final_delay: float = 0.0
     min_interruption_duration: float = _DEFAULT_MIN_INTERRUPTION_DURATION
     min_interruption_words: int = 0
 
@@ -119,6 +121,16 @@ def resolve_pipeline_config(env: Mapping[str, str] | None = None) -> PipelineCon
         env_str(source, "VOICE_AGENT_TTS_PROVIDER", default_tts) or default_tts
     )
 
+    minimum = env_float(source, "VOICE_AGENT_MIN_ENDPOINTING_DELAY", 0.2)
+    maximum = env_float(source, "VOICE_AGENT_MAX_ENDPOINTING_DELAY", 0.8)
+    early = env_float(source, "VOICE_AGENT_EARLY_FINAL_DELAY", 0.65 if stt_provider == "dashscope" else 0.0)
+    if not 0 <= minimum <= maximum or not math.isfinite(maximum):
+        raise ValueError(
+            "Require 0 <= VOICE_AGENT_MIN_ENDPOINTING_DELAY <= VOICE_AGENT_MAX_ENDPOINTING_DELAY < infinity"
+        )
+    if not math.isfinite(early) or early < 0:
+        raise ValueError("VOICE_AGENT_EARLY_FINAL_DELAY must be finite and non-negative")
+
     return PipelineConfig(
         stt_provider=stt_provider,
         llm_provider=llm_provider,
@@ -126,8 +138,9 @@ def resolve_pipeline_config(env: Mapping[str, str] | None = None) -> PipelineCon
         vad_min_speech_duration=env_float(source, "VOICE_AGENT_VAD_MIN_SPEECH_DURATION", 0.05),
         vad_min_silence_duration=env_float(source, "VOICE_AGENT_VAD_MIN_SILENCE_DURATION", 0.25),
         vad_activation_threshold=env_float(source, "VOICE_AGENT_VAD_ACTIVATION_THRESHOLD", 0.5),
-        min_endpointing_delay=env_float(source, "VOICE_AGENT_MIN_ENDPOINTING_DELAY", 0.2),
-        max_endpointing_delay=env_float(source, "VOICE_AGENT_MAX_ENDPOINTING_DELAY", 0.8),
+        min_endpointing_delay=minimum,
+        max_endpointing_delay=maximum,
+        early_final_delay=min(early, maximum),
         min_interruption_duration=env_float(
             source, "VOICE_AGENT_MIN_INTERRUPTION_DURATION", _DEFAULT_MIN_INTERRUPTION_DURATION
         ),

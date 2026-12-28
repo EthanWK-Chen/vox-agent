@@ -29,6 +29,14 @@
 
 > **混搭示例**：若希望使用百炼 Paraformer + DeepSeek (`OPENAI_BASE_URL=https://api.deepseek.com/v1`) + 百炼 CosyVoice，可保持 `VOICE_AGENT_PROVIDER=dashscope`，并设置 `VOICE_AGENT_LLM_PROVIDER=openai`、`VOICE_AGENT_LLM_MODEL=deepseek-chat` 与 `OPENAI_API_KEY`。
 
+## 语音轮次检测
+
+开发和运行模式都使用本地 LiveKit `v1-mini` 轮次检测，无需配置云端轮次检测凭据。首次入房可在 `[pipeline]` 日志中核对检测模型。ASR、LLM 和 TTS 仍使用所选供应商。
+
+普通收句沿用 `VOICE_AGENT_MIN_ENDPOINTING_DELAY`（默认 0.20 秒）与 `VOICE_AGENT_MAX_ENDPOINTING_DELAY`（默认 0.80 秒）。若说话中已收到非空分段定稿，`VOICE_AGENT_EARLY_FINAL_DELAY` 可临时提高该段的最短收句时间，遵守原上下限。百炼默认 0.65 秒，其他识别服务默认 0。设为 0 可关闭。该时长从最后发声时刻算起，不是追加的等待时间。插话门槛不变。
+
+复验时自然说“预算上限取消吧，但是网速还是要千兆”。对照 `[ASR]`、`[Endpoint]`、`[Schedule]` 和 `[Barge-in]`，确认分段定稿合成一个有效轮次。再说一句简短的问题，核对普通收句设置已恢复。超过判定窗口才抵达的转写仍有拆轮风险。
+
 ## 可选的主子智能体调度
 
 默认关闭。要在本地联调时启用，在仓库根目录的 `.env` 中设置下列路径，重启 Worker。相对路径从 `apps/voice-agent` 解析，也可以使用绝对路径。
@@ -50,6 +58,8 @@ VOICE_AGENT_SCHEDULE_PATH=scheduling.example.yaml
 启用时，主模型在有效发言确认后开始生成。同一轮最多发起一批工具调用，汇总后续答一次。可用 `[Schedule]` 日志检查实际调用、耗时和失败类型。移除路径或将 YAML 总开关设为 `enabled: false` 后重启，可恢复原语音管道。
 
 按需工具还必须在本轮满足依赖条件。启用调度时，百炼主模型请求显式传递 `VOICE_AGENT_LLM_TEMPERATURE`（默认 `0.6`）。各子模型的温度由 YAML 中的 `inference.temperature` 独立控制。
+
+若希望减少等待，可单独把 `intent` 或 `communication_state` 的 `prefetch` 设为 `true`。该角色须开启 `on_demand` 且没有前置依赖。默认关闭。开启后在每次客户发言定稿时与主模型并行分析，同轮自动触发或按需调用仍只执行一次。未选中且无需自动执行的分析不写入记忆，但仍会发送数据并产生模型费用。此开关不提前生成回复。
 
 ## 双向流式合成与字级回滚
 
@@ -156,6 +166,19 @@ python -m uv run --directory apps/voice-agent python tests/integration/live_sche
 
 - `expected` 是评审建议的工具集合，空数组表示直答。`missing` 和 `extra` 分别列出漏选和多选的工具。后台的 `needs`、定轮自动分析和直答后忽略的工具请求都不算主动调用。还需核对 `utterance`、`answer` 和 `sub`，确认是否解决了客户问题。
 - 工具续答时，`decision_ms` 计至首次主请求结束，`wait_ms` 为等待所需分析及组装结果的时间，`resume_ms` 从第二次主请求开始计至首个回复文本。定轮复用时，分析总耗时和主模型实际等待时间不同。
+
+#### 提前分析对照
+
+以下命令使用真实百炼文本模型和 CosyVoice，产生模型与合成费用。可加 `--text-only` 关闭合成。仅使用虚构对话，音频只在内存计时。
+
+```powershell
+python -m uv run --directory apps/voice-agent python tests/integration/live_scheduling.py --live --autonomous --compare-prefetch --repeat 2
+```
+
+在原有样本外增加 9 轮独立对话。每次对照按同样的 27 轮输入分别运行按需与提前分析两种模式。每通电话交换先后次序，下一次重复再反转顺序。上述命令共运行 108 轮。脚本不修改本地 YAML。
+
+- 按 `trial` 和 `case` 配对，核对实际工具集合一致的样本。汇总按 `mode` 和实际回复路径给出首帧 P50、P95、超过 1 秒的次数、调用次数及用量。首帧只计至 Worker 收到合成音频。
+- 新样本的 `check` 是人工审核要点。结合客户原话与 `answer` 逐条检查改口、歧义、沟通要求及未授权承诺。工具匹配独立计分，标签与审核要点不会发送给模型。
 
 ## 插话、断句与上下文回滚验证
 

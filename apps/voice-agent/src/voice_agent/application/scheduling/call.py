@@ -182,6 +182,7 @@ class CallScheduler:
             self._publish(EventKind.ROUND)
             for name in rounded:
                 run.submit(name)
+        run.prefetch()
         return reply
 
     def finish(self, message_id: str, *, interrupted: bool) -> None:

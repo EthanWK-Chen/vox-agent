@@ -6,9 +6,11 @@ models:
 agents:
   intent:
     model: light
-    inference: {temperature: 0.1, max_output_tokens: 128}
+    inference: {temperature: 0.0, max_output_tokens: 64}
     result_scope: turn
     on_demand: true
+    # 设为 true 将每轮提前分析，未选中也会产生模型费用。
+    prefetch: false
 
   needs:
     model: light
@@ -19,11 +21,12 @@ agents:
 
   communication_state:
     model: light
-    inference: {temperature: 0.1, max_output_tokens: 128}
+    inference: {temperature: 0.1, max_output_tokens: 80}
     result_scope: call
     triggers:
       - event: round
         every_turns: 3
     on_demand: true
+    prefetch: false
     # 改为 [needs] 后，本轮沟通状态分析等待需求分析的结果。
     depends_on: []

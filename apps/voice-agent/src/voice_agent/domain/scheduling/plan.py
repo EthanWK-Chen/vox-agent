@@ -40,6 +40,7 @@ class Rule:
     triggers: tuple[Trigger, ...] = ()
     on_demand: bool = False
     depends_on: tuple[str, ...] = ()
+    prefetch: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +54,8 @@ class Plan:
             path = f"agents.{name}"
             if not name or rule.name != name:
                 raise ValueError(f"{path}: invalid agent name")
+            if rule.prefetch and (not rule.on_demand or rule.depends_on):
+                raise ValueError(f"{path}.prefetch: requires on_demand without dependencies")
             if len(set(rule.depends_on)) != len(rule.depends_on):
                 raise ValueError(f"{path}.depends_on: duplicate dependency")
             if len(set(rule.triggers)) != len(rule.triggers):

@@ -15,4 +15,7 @@ class ScheduledDashScopeLLM(aliyun.LLM):
         supplied = kwargs.get("extra_kwargs", {})
         extra = dict(supplied) if utils.is_given(supplied) else {}
         extra.setdefault("temperature", self._temperature)
+        if (kwargs.get("tool_choice") == "auto" and len(kwargs.get("tools") or []) > 1
+                and "parallel_tool_calls" not in extra):
+            kwargs.setdefault("parallel_tool_calls", True)
         return super().chat(**{**kwargs, "extra_kwargs": extra})

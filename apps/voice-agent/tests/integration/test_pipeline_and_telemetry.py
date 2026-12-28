@@ -50,6 +50,26 @@ def test_resolve_pipeline_config_presets_and_overrides() -> None:
     )
 
 
+def test_early_final_delay_follows_asr_and_respects_configured_maximum():
+    assert resolve_pipeline_config({}).early_final_delay == 0.65
+    assert resolve_pipeline_config({"VOICE_AGENT_STT_PROVIDER": "deepgram"}).early_final_delay == 0
+    assert resolve_pipeline_config({"VOICE_AGENT_EARLY_FINAL_DELAY": "0"}).early_final_delay == 0
+    assert resolve_pipeline_config({"VOICE_AGENT_MAX_ENDPOINTING_DELAY": "0.5"}).early_final_delay == 0.5
+    cfg = resolve_pipeline_config({"VOICE_AGENT_PROVIDER": "global", "VOICE_AGENT_STT_PROVIDER": "aliyun"})
+    assert cfg.early_final_delay == 0.65
+
+
+@pytest.mark.parametrize("env", [
+    {"VOICE_AGENT_EARLY_FINAL_DELAY": "nan"},
+    {"VOICE_AGENT_EARLY_FINAL_DELAY": "-1"},
+    {"VOICE_AGENT_MIN_ENDPOINTING_DELAY": "1", "VOICE_AGENT_MAX_ENDPOINTING_DELAY": "0.5"},
+    {"VOICE_AGENT_MAX_ENDPOINTING_DELAY": "inf"},
+])
+def test_invalid_endpoint_delays_are_rejected(env):
+    with pytest.raises(ValueError, match="DELAY"):
+        resolve_pipeline_config(env)
+
+
 def test_build_dashscope_providers() -> None:
     env = {"DASHSCOPE_API_KEY": "sk-test-dashscope", "VOICE_AGENT_TTS_VOICE": "longanyang"}
     assert isinstance(build_stt("dashscope", env), aliyun.STT)
@@ -98,6 +118,23 @@ def test_missing_credentials_raise_clear_error() -> None:
 def test_load_local_silero_vad() -> None:
     vad_model = load_vad({"VOICE_AGENT_VAD_MIN_SILENCE_DURATION": "0.22"})
     assert vad_model is not None
+
+
+def test_early_final_does_not_measure_delay_from_previous_speech(caplog: pytest.LogCaptureFixture) -> None:
+    tracker = SessionTelemetryTracker(room_name="two-turns")
+    started = agents.UserStateChangedEvent(old_state="listening", new_state="speaking")
+    ended = agents.UserStateChangedEvent(old_state="speaking", new_state="listening")
+    final = agents.UserInputTranscribedEvent(transcript="取消上限。", is_final=True, language="zh")
+    with caplog.at_level(logging.INFO):
+        tracker.on_user_state_changed(started)
+        tracker.on_user_state_changed(ended)
+        tracker.on_user_input_transcribed(final)
+        tracker.on_user_state_changed(started)
+        tracker.on_user_input_transcribed(final)
+    lines = [line for line in caplog.messages if "[ASR]" in line]
+    assert len(lines) == 2
+    assert "elapsed_since_vad_end_ms=" in lines[0] and "n/a" not in lines[0]
+    assert "elapsed_since_vad_end_ms=n/a" in lines[1]
 
 
 def test_telemetry_logs_vad_asr_llm_tts_and_e2e(caplog: pytest.LogCaptureFixture) -> None:
