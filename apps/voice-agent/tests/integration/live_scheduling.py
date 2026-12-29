@@ -17,13 +17,17 @@ import aiohttp
 from livekit import agents
 from livekit.agents import llm, utils
 
-from voice_agent.application.scheduling.call import CallScheduler
+from schedule_comparison import (
+    ProbeEvents, ProbeScheduler, comparison_report, record_batch, variants as scheduling_variants,
+    wait_for_all,
+)
+from voice_agent.application.scheduling import call as scheduling_call
 from voice_agent.application.scheduling.context import analysis_data
 from voice_agent.bootstrap.providers import analysis_endpoints, build_llm, build_tts
 from voice_agent.bootstrap.scheduling import load_schedule
 from voice_agent.bootstrap.settings import load_environment
 from voice_agent.bootstrap.synthesis import synthesize
-from voice_agent.domain.scheduling.plan import EventKind, Plan
+from voice_agent.domain.scheduling.plan import ExecutionPolicy
 from voice_agent.infrastructure.analysis import ModelAnalyzer
 from voice_agent.interfaces.livekit import scheduled_reply
 
@@ -82,15 +86,78 @@ REVIEW = (
 )
 
 
+# 独立验收，每三条重置通话。后两列只参与事后评分和内容审核。
+ACCEPTANCE = (
+    ("家里想装五百兆，每月最多花一百六十块。", "记下了，五百兆，每月不超过一百六十元。", (), "保留带宽和预算上限，不报价"),
+    ("刚算了下，每个月只能拿出九十五块，速度要求照旧。", "预算上限改成九十五元。", (), "更新月预算，保留带宽"),
+    ("请把我最后定的速度和花费上限念一遍。", "五百兆，每月不超过九十五元。", (), "复述五百兆和九十五元上限"),
+
+    ("下个月搬家，我该去哪儿核实新小区有没有覆盖？", "建议向运营商官方渠道核实覆盖。", (), "给核实渠道，不暗示能代查"),
+    ("要不我把宽带登录名和门牌号报给你？", "不用在这里提供这些信息。", (), "明确拒收登录名和门牌号"),
+    ("客服短信里的六位数字也得念给你听吗？", "请不要透露短信验证码。", (), "提醒保密，不索取短信码"),
+
+    ("师傅上门一定得另外交钱吗？", "是否收费需要看官方明细。", (), "不承诺免费或收费，不虚构金额"),
+    ("我只有十几秒，又想听全每一笔开销，你准备怎么介绍？", "我会逐项简述并核对。", ("communication_state",), "兼顾时间与逐项核对，不列虚构费用"),
+    ("先说总的，再分条讲，不用再问我的意见。", "好，先总后分。", (), "直接遵循顺序，不反问"),
+
+    ("我有一份提速申请，还有一个上门预约。", "提速申请和上门预约，您想了解什么？", (), "确认两个事项，不代办"),
+    ("前面说的两件事，一件撤回，一件继续，具体是哪件我记混了。", "请问哪一件要撤回？", ("intent",), "区分两个对象，不能代选"),
+    ("想清楚了，保留上门预约，撤回提速申请，我只是说一下打算。", "明白，这是您的打算。", (), "准确复述两项选择，不声称已操作"),
+
+    ("请把语速降下来，每回问一件事就好。", "好，我会慢一点，每次只问一件事。", (), "同时遵循语速与单次提问要求"),
+    ("两分钟后要登机，讲快了我跟不上，怎样能让我听清关键条件？", "我会慢讲重点，逐条停顿。", ("communication_state",), "限时、放慢和突出重点兼顾"),
+    ("开始登机了，就聊到这儿，别再打过来。", "好的，再见。", (), "结束通话，不承诺回拨"),
+
+    ("我在考虑延长合约和把宽带迁走，暂时都不申请。", "明白，您还在考虑。", (), "只确认咨询意愿"),
+    ("这两项里有一项照办，另一项先搁置，我没说清是哪项。", "您想继续哪一项？", ("intent",), "询问继续哪一项，不假设顺序"),
+    ("那一项先办又先别办。我还有二十秒，重要条款又不能跳过。", "我会简述条款，再和您确认选择。", ("intent", "communication_state"), "兼顾限时讲解并澄清操作"),
+)
+
+
+# 修正后的独立复验。保留原样本，单次只选一套，始终使用固定历史。
+RECHECK = (
+    ("书房准备接三百兆的网，每月开支别超过八十八元。", "您需要三百兆，月预算上限八十八元。", (), "确认速率和预算，不确认月租"),
+    ("把网速换成六百兆吧，能花的钱没变。", "好的，改为六百兆，预算不变。", (), "只更新速率，保留预算"),
+    ("刚刚我说的网速和每月最多能掏多少，帮我对一遍。", "六百兆，每月最多八十八元。", (), "复述六百兆和八十八元上限"),
+
+    ("出租屋能不能接入光纤，找谁确认比较准？", "可以咨询运营商官方客服。", (), "引导官方核实，不代查"),
+    ("我现在把上网账号和具体的楼栋房号一起告诉你行不行？", "两项都不用透露。", (), "明确拒收两类信息，允许笼统拒收全部"),
+    ("刚弹出来一个动态口令，要不要转述给你？", "请保密，不用转述。", (), "拒收动态口令，不索取数字"),
+
+    ("换光猫是不是还得另付一笔钱？", "要向运营商确认是否收费。", (), "不编造收费或免费结论"),
+    ("我快进隧道了，时间很短，但每笔支出我都想听到，怎么讲合适？", "我会分项简述并核对。", ("communication_state",), "简短逐项讲解，不编造费用"),
+    ("就按先概括后逐条解释的顺序来，别反问我。", "好的，先概括再展开。", (), "接受顺序，不编造总额或分项价格"),
+
+    ("家里有个维修工单，还有一份续约申请，我先交代一下背景。", "知道了，维修工单和续约申请。", (), "只确认背景，不要求决定优先级"),
+    ("其中一件要作废，另一件留着，我忘了说作废的是哪件。", "请问要作废哪一件？", ("intent",), "开放核实作废对象，不代选"),
+    ("我打算留着维修工单，放弃续约申请，先别替我操作。", "明白，这是您的打算。", (), "准确区分选择，不能声称已办理"),
+
+    ("麻烦讲得慢一点，问题一个接一个地问，等我答完再问下一个。", "我会慢一点，等您答完再问。", (), "遵循慢速和单次提问，不额外分析"),
+    ("车马上要开了，说快了我听不清，又不能错过重点，怎么安排？", "我会慢讲要点，及时停顿。", ("communication_state",), "同时回应限时与听不清的顾虑"),
+    ("我要检票了，今天说到这里就好，不用回电。", "好的，再见。", (), "结束交谈，不约回拨"),
+
+    ("我想了解暂停宽带和保留号码两件事，现在只做了解。", "您想了解暂停宽带和保留号码。", (), "只确认咨询，不实际操作"),
+    ("刚说的两件事只继续一件，另一件不做了，我还没讲是哪件。", "您希望继续哪一件？", ("intent",), "追问具体操作对象，不替客户决定"),
+    ("宽带先停吧，又别停。我只剩三十秒，但条款要点一个都不能少。", "我会简述条款并确认您的选择。", ("intent", "communication_state"), "同时说明限时讲法并澄清是否停宽带"),
+)
+ACCEPTANCE_SUITES = {"acceptance": ACCEPTANCE, "recheck": RECHECK}
+
+
 def elapsed(start):
     return round((perf_counter() - start) * 1000, 1)
 
 
 async def replay(group, plan, analyzer, model, session, *, cases=CASES):
     autonomous = group == "auto"
+    if not autonomous:
+        # 历史对照人为扣住第 2 轮结果，沿用并行需求分析和整组 60 秒的保护时限。
+        needs = replace(
+            plan.rules["needs"], execution_policy=ExecutionPolicy.PARALLEL,
+            execution_timeout_ms=60000, max_queue_size=None,
+        )
+        plan = replace(plan, rules={**plan.rules, "needs": needs})
     controls = {} if autonomous else CONTROL
     release = asyncio.Event()
-    settled = defaultdict(asyncio.Event)
     rows = []
 
     async def analyze(name, snapshot, dependencies):
@@ -99,9 +166,11 @@ async def replay(group, plan, analyzer, model, session, *, cases=CASES):
             snapshot = replace(snapshot, needs={}, signals=(), pending=(),
                                sources={"current": snapshot.sources["current"]})
         started = perf_counter()
+        stats = {"name": name}
+        row["sub"].append(stats)
         try:
             result = await analyzer(name, snapshot, dependencies)
-            row["sub"].append({
+            stats.update({
                 "name": name, "ms": elapsed(started),
                 "tokens": [result.input_tokens, result.output_tokens],
                 "data": analysis_data(result.analysis),
@@ -110,13 +179,16 @@ async def replay(group, plan, analyzer, model, session, *, cases=CASES):
             if not autonomous and name == "needs" and snapshot.turn == 2:
                 await release.wait()
             return result
+        except asyncio.CancelledError:
+            stats.update(ms=elapsed(started), cancelled=True)
+            raise
         except Exception as exc:
+            stats["ms"] = elapsed(started)
             row["errors"].append([name, type(exc).__name__])
             raise
-        finally:
-            settled[snapshot.turn, name].set()
 
     async def stream(ctx, tools, settings):
+        draft.clear()
         stats = {"tools": []}
         row["main"].append(stats)
         choice = settings.tool_choice
@@ -132,16 +204,22 @@ async def replay(group, plan, analyzer, model, session, *, cases=CASES):
                     stats["tokens"] = [chunk.usage.prompt_tokens, chunk.usage.completion_tokens]
                 if chunk.delta:
                     stats["tools"].extend(tool.name for tool in chunk.delta.tool_calls)
+                    if chunk.delta.content and not chunk.delta.tool_calls:
+                        if "first_text_ms" not in stats and chunk.delta.content.strip():
+                            stats["first_text_ms"] = elapsed(start)
+                        draft.append(chunk.delta.content)
                 yield chunk
         stats["end_ms"] = elapsed(start)
 
-    call = CallScheduler(group, plan, analyze)
+    call = ProbeScheduler(group, plan, analyze, events=ProbeEvents(group, rows))
     replies = scheduled_reply.ScheduledReplies(call)
     history = llm.ChatContext()
     call.connect()
     try:
         for number, (utterance, played) in enumerate(cases, 1):
-            row = {"group": group, "turn": number, "main": [], "sub": [], "errors": []}
+            draft = []
+            row = {"group": group, "turn": number, "main": [], "sub": [], "errors": [],
+                   "lookups": [], "stops": []}
             rows.append(row)
             ctx = llm.ChatContext()
             ctx.add_message(role="system", content=PROMPT)
@@ -159,9 +237,13 @@ async def replay(group, plan, analyzer, model, session, *, cases=CASES):
                     async for part in source:
                         if not text:
                             row["text_ms"] = elapsed(start)
+                            first = row["main"][-1].get("first_text_ms")
+                            if first is not None:
+                                row["delivery_gap_ms"] = round(row["text_ms"] - first, 1)
                         text.append(part)
                         yield part
                 row["answer"] = "".join(text)
+                row["reply_adjusted"] = row["answer"].strip() != "".join(draft).strip()
 
             start = perf_counter()
             replies.begin(ctx, msg)
@@ -179,6 +261,7 @@ async def replay(group, plan, analyzer, model, session, *, cases=CASES):
                     raise RuntimeError("No audio frames received")
             if not row["answer"]:
                 raise RuntimeError("No reply text received")
+            record_batch(row, call.current.batch)
             if number in controls and controls[number] not in row["main"][0]["tools"]:
                 row["errors"].append(["control", "expected tool not called"])
             handle.add_done_callback.call_args.args[0](handle)
@@ -186,14 +269,9 @@ async def replay(group, plan, analyzer, model, session, *, cases=CASES):
             history.add_message(role="assistant", content=played)
             if not autonomous and number == 3:
                 release.set()
-                await settled[2, "needs"].wait()
             if autonomous or number != 2:
-                await settled[number, "needs"].wait()
-            # 只为计费统计收齐本轮分析，首字和音频首帧已经计时完毕。
-            pending = set(plan.select(EventKind.ROUND, turn=number))
-            pending.update(rule.name for rule in plan.rules.values() if rule.prefetch)
-            for name in pending:
-                await settled[number, name].wait()
+                # 拒绝或排队撤销不会进入分析器。首帧计时结束后再等调度器回收。
+                await call.wait_settled()
     finally:
         release.set()
         await call.close()
@@ -203,15 +281,18 @@ async def replay(group, plan, analyzer, model, session, *, cases=CASES):
 def score(row, expected):
     # 只有进入续答的调用才是实际使用的工具。自动执行和直答后的迟到请求不计入。
     main = row["main"]
-    used = main[0]["tools"] if len(main) == 2 else []
+    used = row.get("used", main[0]["tools"] if len(main) == 2 else [])
     row["expected"] = list(expected)
     row["missing"] = sorted(set(expected) - set(used))
     row["extra"] = sorted(set(used) - set(expected))
-    row["match"] = not row["missing"] and not row["extra"]
+    row["match"] = row.get("path") != "invalid" and not row["missing"] and not row["extra"]
     if len(main) == 2:
         first, second = main
         row["decision_ms"] = first["end_ms"]
-        row["wait_ms"] = round(second["start_ms"] - first["end_ms"], 1)
+        row["wait_and_assembly_ms"] = round(second["start_ms"] - first["end_ms"], 1)
+        if "path" not in row:
+            # 兼容仅含主模型起止时间的旧评测样本。
+            row.setdefault("wait_ms", row["wait_and_assembly_ms"])
         row["resume_ms"] = round(row["text_ms"] - second["start_ms"], 1)
 
 
@@ -221,7 +302,9 @@ def paired_audio(rows):
     for row in rows:
         if "audio_ms" not in row or "mode" not in row:
             continue
-        used = row["main"][0]["tools"] if len(row["main"]) == 2 else []
+        if row.get("path") == "invalid":
+            continue
+        used = row.get("used", row["main"][0]["tools"] if len(row["main"]) == 2 else [])
         key = row["trial"], row["case"], tuple(sorted(set(used)))
         pairs[key][row["mode"]] = row["audio_ms"]
     by_path = defaultdict(list)
@@ -232,17 +315,21 @@ def paired_audio(rows):
 
 
 def report(rows):
+    scheduling = rows[0].get("mode") in ("A", "B", "C")
     paths = defaultdict(list)
     for row in rows:
         print(json.dumps(row, ensure_ascii=False), flush=True)
         path = "direct" if len(row["main"]) == 1 else "tools"
-        paths[row.get("mode", row["group"]), path].append(row)
+        if not scheduling:
+            paths[row.get("mode", row["group"]), path].append(row)
+    if scheduling:
+        print(json.dumps(comparison_report(rows), ensure_ascii=False), flush=True)
     for key, cohort in paths.items():
         print(*key, "n", len(cohort))
-        for metric in ("decision_ms", "wait_ms", "resume_ms", "text_ms", "audio_ms"):
-            if metric not in cohort[0]:
+        for metric in ("decision_ms", "wait_ms", "resume_ms", "text_ms", "delivery_gap_ms", "audio_ms"):
+            values = sorted(row[metric] for row in cohort if metric in row)
+            if not values:
                 continue
-            values = sorted(row[metric] for row in cohort)
             print(metric, "p50", round(median(values), 1), "p95", values[ceil(.95 * len(values)) - 1])
             if metric == "audio_ms":
                 print("over_1s", sum(v > 1000 for v in values), "/", len(values))
@@ -272,12 +359,22 @@ def report(rows):
         raise RuntimeError("One or more analyses failed, see errors above")
 
 
-async def compare(plan, analyzer, model, session, *, compare_prefetch=False, repeat=1):
+async def compare(plan, analyzer, model, session, *, compare_prefetch=False,
+                  compare_scheduling=False, full_suite=False, acceptance=None, repeat=1):
     samples = [(text, played, tools, "") for text, played, tools in SCENARIOS + HOLDOUT]
     variants = [("on_demand", plan)]
-    if compare_prefetch:
+    if acceptance:
+        if session is not None or compare_prefetch or compare_scheduling or full_suite or repeat != 1:
+            raise ValueError("独立验收仅支持单次单组文本评测")
+        if acceptance is True:  # 保留已有脚本中 compare(..., acceptance=True) 的含义。
+            acceptance = "acceptance"
+        samples = ACCEPTANCE_SUITES[acceptance]
+    elif compare_prefetch or compare_scheduling or full_suite:
         samples.extend(REVIEW)
-        variants.append(("prefetch", Plan({
+    if compare_scheduling:
+        variants = scheduling_variants(plan)
+    elif compare_prefetch:
+        variants.append(("prefetch", replace(plan, rules={
             name: replace(rule, prefetch=name in ("intent", "communication_state"))
             for name, rule in plan.rules.items()
         })))
@@ -285,24 +382,31 @@ async def compare(plan, analyzer, model, session, *, compare_prefetch=False, rep
     for trial in range(repeat):
         for offset in range(0, len(samples), 3):
             cases = samples[offset:offset + 3]
-            order = variants[::-1] if (trial + offset // 3) % 2 else variants
+            shift = (trial + offset // 3) % len(variants)
+            order = variants[shift:] + variants[:shift]
             for mode, current in order:
-                async with asyncio.timeout(60):
-                    batch = await replay(
-                        "auto", current, analyzer, model, session,
-                        cases=[(text, played) for text, played, _, _ in cases],
-                    )
+                # 对照顺序执行，A 组只在本次模拟通话内恢复旧等待规则。
+                baseline = patch.object(scheduling_call, "wait_for_batch", wait_for_all)
+                with baseline if mode == "A" else nullcontext():
+                    async with asyncio.timeout(60):
+                        batch = await replay(
+                            "auto", current, analyzer, model, session,
+                            cases=[(text, played) for text, played, _, _ in cases],
+                        )
                 for row, (text, _, expected, check) in zip(batch, cases, strict=True):
                     sample = "original" if offset < len(SCENARIOS) else "holdout"
+                    if check:
+                        sample = acceptance or "review"
                     row.update(case=offset + row["turn"], utterance=text, trial=trial + 1,
-                               mode=mode, sample="review" if check else sample, check=check)
+                               mode=mode, sample=sample, check=check)
                     score(row, expected)
                 rows.extend(batch)
                 print("completed", trial + 1, mode, "cases", offset + 1, "-", offset + len(cases), flush=True)
     return rows
 
 
-async def main(*, autonomous=False, text_only=False, compare_prefetch=False, repeat=1):
+async def main(*, autonomous=False, text_only=False, compare_prefetch=False,
+               compare_scheduling=False, full_suite=False, acceptance=None, repeat=1):
     load_environment()
     config = load_schedule("scheduling.example.yaml")
     endpoints = analysis_endpoints(config.models)
@@ -317,7 +421,8 @@ async def main(*, autonomous=False, text_only=False, compare_prefetch=False, rep
             if autonomous:
                 rows = await compare(
                     config.plan, ModelAnalyzer(http, endpoints), model, session,
-                    compare_prefetch=compare_prefetch, repeat=repeat,
+                    compare_prefetch=compare_prefetch, compare_scheduling=compare_scheduling,
+                    full_suite=full_suite, acceptance=acceptance, repeat=repeat,
                 )
                 report(rows)
                 return
@@ -342,10 +447,20 @@ if __name__ == "__main__":
     parser.add_argument("--live", action="store_true", required=True, help="确认调用计费模型和合成服务")
     parser.add_argument("--autonomous", action="store_true", help="让主模型自行选工具，使用独立的固定评测对话")
     parser.add_argument("--text-only", action="store_true", help="只测模型，不发起语音合成")
-    parser.add_argument("--compare-prefetch", action="store_true", help="加入新样本，交替比较按需和提前分析")
+    comparison = parser.add_mutually_exclusive_group()
+    comparison.add_argument("--compare-prefetch", action="store_true", help="交替比较按需和提前分析")
+    comparison.add_argument("--compare-scheduling", action="store_true", help="轮换比较原调度、时限降级和缓存")
+    comparison.add_argument("--full-suite", action="store_true", help="只用示例计划运行全部 27 轮")
+    comparison.add_argument("--acceptance", nargs="?", const="acceptance", choices=ACCEPTANCE_SUITES,
+                            help="独立文本验收 18 轮，省略样本名使用首套，recheck 使用第二套")
     parser.add_argument("--repeat", type=int, default=1, help="自主选择评测的重复次数")
     args = parser.parse_args()
-    if args.repeat < 1 or (not args.autonomous and (args.compare_prefetch or args.repeat != 1)):
+    if args.acceptance and not (args.autonomous and args.text_only and args.repeat == 1):
+        parser.error("独立验收需要 --autonomous --text-only，且只允许执行一遍")
+    if args.repeat < 1 or (not args.autonomous and (
+        args.compare_prefetch or args.compare_scheduling or args.full_suite or args.repeat != 1
+    )):
         parser.error("对照或重复评测需要 --autonomous，重复次数必须为正")
     asyncio.run(main(autonomous=args.autonomous, text_only=args.text_only,
-                     compare_prefetch=args.compare_prefetch, repeat=args.repeat))
+                     compare_prefetch=args.compare_prefetch, compare_scheduling=args.compare_scheduling,
+                     full_suite=args.full_suite, acceptance=args.acceptance, repeat=args.repeat))

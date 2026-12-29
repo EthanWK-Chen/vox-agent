@@ -1,5 +1,6 @@
 import asyncio
 from collections import Counter
+from dataclasses import replace
 
 import pytest
 
@@ -8,9 +9,11 @@ from voice_agent.application.scheduling.call import CallScheduler
 from voice_agent.application.scheduling.events import RuntimeEvents
 from voice_agent.bootstrap.scheduling import load_schedule
 from voice_agent.domain.conversation.memory import (
-    Change, CommunicationState, Intent, Needs,
+    Change, CommunicationState, Intent, Message, Needs,
 )
-from voice_agent.domain.scheduling.plan import EventKind, Plan, Rule, Trigger
+from voice_agent.domain.scheduling.plan import (
+    CachePolicy, EventKind, ExecutionPolicy, Plan, Rule, SchedulePolicy, Trigger,
+)
 
 
 def example():
@@ -23,6 +26,191 @@ def plan(*rules):
 
 async def unused(*args):
     raise AssertionError("unexpected analysis")
+
+
+async def test_all_entry_points_share_call_capacity_but_another_call_is_independent():
+    started, release = asyncio.Event(), asyncio.Event()
+    notices = []
+    calls = []
+
+    async def observe(event):
+        notices.append(event)
+
+    async def analyze(name, snapshot, dependencies):
+        calls.append(name)
+        if name == "startup":
+            started.set()
+            await release.wait()
+        return Result(Intent((name,), False))
+
+    rules = Plan({
+        "startup": Rule("startup", (Trigger(EventKind.CONNECTED),)),
+        "automatic": Rule("automatic", (Trigger(EventKind.USER_TURN),), on_demand=True),
+        "round": Rule("round", (Trigger(EventKind.ROUND, 1),)),
+        "prefetch": Rule("prefetch", on_demand=True, prefetch=True),
+        "tool": Rule("tool", on_demand=True),
+    }, SchedulePolicy(max_concurrent_tasks=1))
+    one = CallScheduler("one", rules, analyze, events=RuntimeEvents("one", (observe,)))
+    two = CallScheduler("two", rules, analyze)
+    try:
+        async with asyncio.timeout(1):
+            one.connect()
+            await started.wait()
+            reply = one.begin("first", "好")
+            assert await reply.request(["automatic", "prefetch", "tool", "tool"]) == [None] * 4
+            assert calls == ["startup"]
+            two.connect()
+            await asyncio.sleep(0)
+            assert calls == ["startup", "startup"]
+            rejected = [e for e in notices if e.kind == "agent_rejected"]
+            assert Counter(e.agent for e in rejected) == {
+                "automatic": 1, "round": 1, "prefetch": 1, "tool": 1,
+            }
+            assert all(e.reason == "call_limit" for e in rejected)
+            release.set()
+            await one.wait_settled()
+            assert await one.begin("next", "好").request(["tool"]) == [Intent(("tool",), False)]
+    finally:
+        release.set()
+        await asyncio.gather(one.close(), two.close())
+
+
+async def test_interrupted_execution_keeps_its_slot_until_analyzer_really_exits():
+    started, cancelling, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def analyze(name, snapshot, dependencies):
+        calls.append(snapshot.turn)
+        if snapshot.turn == 1:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelling.set()
+                await release.wait()
+        return Result(CommunicationState(("简短",)))
+
+    name = "communication_state"
+    call = CallScheduler("call", plan(Rule(name, on_demand=True, max_concurrency=1)), analyze)
+    try:
+        async with asyncio.timeout(1):
+            first = call.begin("first", "好")
+            waiting = asyncio.create_task(first.request([name]))
+            await started.wait()
+            call.finish("first", interrupted=True)
+            await cancelling.wait()
+            assert await call.begin("next", "继续").request([name]) == [None]
+            assert calls == [1]
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await waiting
+            later = call.begin("later", "继续")
+            assert not later.snapshot.signals
+            assert await later.request([name]) == [CommunicationState(("简短",))]
+            assert calls == [1, 3]
+    finally:
+        release.set()
+        await call.close()
+
+
+async def test_cached_needs_resolve_recovery_reference_against_current_turn():
+    calls = []
+
+    async def analyze(name, snapshot, dependencies):
+        calls.append(snapshot.turn)
+        if snapshot.current.text == "确认":
+            return Result(Needs((Change("预算", "100元", "h1"),)))
+        if snapshot.current.text == "撤销":
+            return Result(Needs((Change("预算", None),)))
+        return Result(Needs(()))
+
+    rule = Rule(
+        "needs", on_demand=True, result_scope="call",
+        cache=CachePolicy(True, ("utterance", "history", "known_needs")),
+    )
+    call = CallScheduler("test", plan(rule), analyze)
+    try:
+        # 两次提出预算时均打断回复，下一轮由需求分析补提。第二次 h1 指向第 4 轮。
+        for i, text in enumerate(("预算100元", "确认", "撤销", "预算100元", "确认"), 1):
+            reply = call.begin(str(i), text)
+            if i == 3:
+                assert reply.snapshot.needs == {"预算": "100元"}
+            if i == 5:
+                assert not reply.snapshot.needs and reply.snapshot.sources["h1"].turn == 4
+            answer, = await reply.request(["needs"])
+            assert answer is not None
+            call.finish(str(i), interrupted=i in (1, 4))
+        assert calls == [1, 2, 3, 4]
+        final = call.begin("6", "继续").snapshot
+        assert final.needs == {"预算": "100元"} and not final.pending
+    finally:
+        await call.close()
+
+
+@pytest.mark.parametrize("interrupt_first", [True, False])
+async def test_hangup_retries_cleanup_without_recounting_cancellation(interrupt_first):
+    started, cleaning, exited = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    notices = []
+
+    async def observe(event):
+        notices.append(event)
+
+    async def analyze(name, snapshot, dependencies):
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cleaning.set()
+            await asyncio.Future()
+        finally:
+            exited.set()
+
+    call = CallScheduler("call", example(), analyze, events=RuntimeEvents("call", (observe,)))
+    before = asyncio.all_tasks()
+    async with asyncio.timeout(1):
+        call.begin("first", "取消续费")
+        await started.wait()
+        if interrupt_first:
+            call.finish("first", interrupted=True)
+            await cleaning.wait()
+        closing = call.close()
+        assert closing is call.close()
+        await closing
+    assert cleaning.is_set() and exited.is_set()
+    assert not asyncio.all_tasks() - before
+    assert [e.reason for e in notices if e.kind == "agent_cancelled"] == [
+        "interrupted" if interrupt_first else "hangup"
+    ]
+    assert call.summary and call.cache_size == 0
+
+
+async def test_close_cancels_queue_and_running_tasks_before_hangup():
+    started = asyncio.Event()
+    calls = []
+
+    async def analyze(name, snapshot, dependencies):
+        calls.append(name)
+        if name == "serial":
+            started.set()
+            await asyncio.Event().wait()
+        return Result(Intent((), True))
+
+    rules = Plan({
+        "serial": Rule("serial", (Trigger(EventKind.USER_TURN),),
+                       execution_policy=ExecutionPolicy.SERIAL),
+        "cleanup": Rule("cleanup", (Trigger(EventKind.HANGUP),)),
+    }, SchedulePolicy(max_concurrent_tasks=1))
+    call = CallScheduler("call", rules, analyze)
+    before = asyncio.all_tasks()
+    async with asyncio.timeout(1):
+        call.begin("first", "好")
+        await started.wait()
+        call.finish("first", interrupted=False)
+        call.begin("second", "继续")
+        await asyncio.sleep(0)
+        await asyncio.gather(call.close(), call.close())
+        assert calls == ["serial", "cleanup"]
+        assert not asyncio.all_tasks() - before
 
 
 @pytest.mark.parametrize("timing", ["before", "during", "ignored", "automatic", "failed"])
@@ -184,9 +372,9 @@ async def test_example_automatic_and_requested_tasks_share_one_execution(fail):
     assert not blocked.is_set()
     with pytest.raises(ValueError, match="one tool batch"):
         await reply.request(["intent"])
-    assert Counter(calls) == Counter([
-        ("needs", 1), ("needs", 2), ("needs", 3), ("intent", 3), ("communication_state", 3),
-    ])
+    # 前两轮未获得执行机会就被新输入替换，第三轮须接手其原话。
+    assert [e.turn for e in reply.snapshot.sources.values()] == [1, 2, 3]
+    assert Counter(calls) == Counter([("needs", 3), ("intent", 3), ("communication_state", 3)])
     assert not reply.snapshot.signals
     call.finish("m3", interrupted=False)
     assert call.begin("m4", "好").snapshot.signals == (() if fail else ("简短",))
@@ -281,8 +469,9 @@ async def test_interrupt_discards_staged_and_cancellation_resistant_results():
     await call.close()
     first = [e for e in notices if e.turn == 1]
     assert Counter(e.kind for e in first) == {
-        "agent_started": 2, "agent_completed": 1, "speech_interrupted": 1,
+        "agent_started": 2, "agent_completed": 1, "speech_interrupted": 1, "agent_cancelled": 1,
     }
+    assert next(e for e in first if e.kind == "agent_cancelled").reason == "interrupted"
     success = next(e for e in first if e.kind == "agent_completed")
     assert (success.input_tokens, success.output_tokens) == (20, 4)
 
@@ -394,3 +583,293 @@ async def test_invalid_role_or_missing_recovery_ref_cannot_write_or_advance_depe
     assert set(snapshot.sources) == {"h1", "h2", "current"}
     assert calls == [(1, "needs"), (2, "needs")]
     await call.close()
+
+
+@pytest.mark.parametrize("automatic", [True, False])
+async def test_latest_transfers_unresolved_needs_across_running_and_queued_replacements(automatic):
+    started, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    seen = []
+
+    async def analyze(name, snapshot, dependencies):
+        seen.append(snapshot)
+        if snapshot.turn == 1:
+            started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                cancelled.set()
+                await release.wait()
+                # 旧执行吞掉取消并返回有效结果，不能清除新认领或恢复旧值。
+                return Result(Needs((Change("预算", "100元"), Change("旧结果", "无效"))))
+        if snapshot.turn == 3:
+            return Result(Needs((Change("带宽", "千兆", "h1"), Change("预算", None, "current"))))
+        return Result(Needs(()))
+
+    rule = Rule(
+        "needs", (Trigger(EventKind.USER_TURN),) if automatic else (), on_demand=True,
+        execution_policy=ExecutionPolicy.LATEST, result_scope="call", max_concurrency=1,
+    )
+    call = CallScheduler("test", plan(rule), analyze)
+    try:
+        async with asyncio.timeout(2):
+            first = call.begin("m1", "预算100元，要千兆")
+            if not automatic:
+                one = asyncio.create_task(first.request(["needs"]))
+            await started.wait()
+            if automatic:
+                call.finish("m1", interrupted=False)
+            second = call.begin("m2", "改为150元")
+            if not automatic:
+                two = asyncio.create_task(second.request(["needs"]))
+                assert await one == [None]
+                call.finish("m1", interrupted=False)
+            await cancelled.wait()
+            if automatic:
+                call.finish("m2", interrupted=False)
+            third = call.begin("m3", "撤销预算限制")
+            three = asyncio.create_task(third.request(["needs"]))
+            if not automatic:
+                assert await two == [None]
+                call.finish("m2", interrupted=False)
+            await asyncio.sleep(0)
+            assert [s.turn for s in seen] == [1]
+            release.set()
+            assert (await three)[0] is not None
+            assert [s.turn for s in seen] == [1, 3]
+            assert [e.message.text for e in seen[-1].sources.values()] == [
+                "预算100元，要千兆", "改为150元", "撤销预算限制",
+            ]
+            assert seen[-1].sources["h1"].turn == 1
+            call.finish("m3", interrupted=False)
+            next_turn = call.begin("m4", "继续")
+            assert next_turn.snapshot.needs == {"带宽": "千兆"}
+            assert not next_turn.snapshot.pending
+    finally:
+        release.set()
+        await call.close()
+
+
+async def test_timed_out_needs_remain_available_for_recovery_and_late_result_is_ignored():
+    cancelled = asyncio.Event()
+
+    async def analyze(name, snapshot, dependencies):
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled.set()
+            return Result(Needs((Change("旧结果", "无效"),)))
+
+    rule = Rule("needs", on_demand=True, result_scope="call", execution_timeout_ms=20)
+    call = CallScheduler("call", plan(rule), analyze)
+    try:
+        async with asyncio.timeout(1):
+            first = call.begin("one", "要千兆")
+            assert await first.request(["needs", "needs"]) == [None, None]
+            call.finish("one", interrupted=False)
+            await cancelled.wait()
+            await call.wait_settled()
+            snapshot = call.begin("two", "好").snapshot
+            assert snapshot.sources["h1"].message.text == "要千兆"
+            assert not snapshot.needs
+    finally:
+        await call.close()
+
+
+async def test_cache_is_visible_only_after_playback_and_hits_do_not_consume_capacity_or_tokens():
+    notices, calls = [], []
+    started, release = asyncio.Event(), asyncio.Event()
+    result = Intent(("私有判断",), False)
+    history = (Message("assistant", "assistant", "私有问题"),)
+
+    async def record(event):
+        notices.append(event)
+
+    async def analyze(name, snapshot, dependencies):
+        calls.append(snapshot.turn)
+        if snapshot.current.text == "阻塞":
+            started.set()
+            await release.wait()
+        return Result(result, 12, 6)
+
+    rules = Plan({"intent": example().rules["intent"]}, SchedulePolicy(max_concurrent_tasks=1))
+    call = CallScheduler("test", rules, analyze, events=RuntimeEvents("test", (record,)))
+    try:
+        async with asyncio.timeout(2):
+            first = call.begin("a", "私有原话", history)
+            assert await first.request(["intent", "intent"]) == [result, result]
+            assert call.cache_size == 0
+            call.finish("a", interrupted=False)
+            assert call.cache_size == 1
+            busy = call.begin("b", "阻塞")
+            waiting = asyncio.create_task(busy.request(["intent"]))
+            await started.wait()
+            repeat = call.begin("c", "私有原话", history)
+            assert await repeat.request(["intent", "intent"]) == [result, result]
+            call.finish("c", interrupted=False)
+            assert not waiting.done()
+            assert calls == [1, 2]
+            release.set()
+            await waiting
+            await asyncio.sleep(0)
+            assert [e.kind for e in notices if e.turn == 1] == [
+                "cache_miss", "agent_started", "agent_completed",
+            ]
+            hit, = [e for e in notices if e.turn == 3]
+            assert hit.kind == "cache_hit" and hit.lookup_us >= 0
+            assert hit.input_tokens is None and hit.output_tokens is None
+            assert "私有" not in repr(notices)
+    finally:
+        release.set()
+        await call.close()
+    assert call.cache_size == 0
+
+
+async def test_partial_playback_and_call_isolation_change_intent_lookup():
+    calls = []
+
+    async def analyze(name, snapshot, dependencies):
+        calls.append(snapshot.turn)
+        return Result(Intent((snapshot.history[-1].text,), False))
+
+    rules = plan(example().rules["intent"])
+    one = CallScheduler("one", rules, analyze)
+    two = CallScheduler("two", rules, analyze)
+    try:
+        for i, (call, heard) in enumerate([
+            (one, "要取消吗？"), (one, "要取消"), (one, "要取消吗？"), (two, "要取消吗？"),
+        ]):
+            history = (Message(str(i), "assistant", heard),)
+            reply = call.begin(f"m{i}", "好", history)
+            assert await reply.request(["intent"]) == [Intent((heard,), False)]
+            call.finish(f"m{i}", interrupted=False)
+        assert calls == [1, 2, 1]
+        assert (one.cache_size, two.cache_size) == (2, 1)
+    finally:
+        await asyncio.gather(one.close(), two.close())
+
+
+@pytest.mark.parametrize("scenario", ["unused", "interrupted", "invalid", "timeout", "adopted"])
+async def test_prefetch_cache_requires_success_adoption_and_playback(scenario):
+    calls = []
+
+    async def analyze(name, snapshot, dependencies):
+        calls.append(snapshot.turn)
+        if scenario == "invalid":
+            return Result(Needs(()))
+        if scenario == "timeout":
+            await asyncio.Future()
+        return Result(Intent(("确认",), False))
+
+    rule = replace(example().rules["intent"], prefetch=True, execution_timeout_ms=20)
+    call = CallScheduler("test", plan(rule), analyze)
+    try:
+        async with asyncio.timeout(1):
+            reply = call.begin("a", "好")
+            await call.wait_settled()
+            if scenario != "unused":
+                answer, = await reply.request(["intent"])
+                assert (answer is None) == (scenario in ("invalid", "timeout"))
+            assert call.cache_size == 0
+            call.finish("a", interrupted=scenario == "interrupted")
+            assert call.cache_size == (1 if scenario == "adopted" else 0)
+            call.begin("b", "好")
+            await call.wait_settled()
+            assert calls == ([1] if scenario == "adopted" else [1, 2])
+    finally:
+        await call.close()
+
+
+async def test_background_cache_write_after_playback_and_hit_reapplies_current_state():
+    calls = []
+    release = asyncio.Event()
+    name = "communication_state"
+    rule = Rule(
+        name, (Trigger(EventKind.USER_TURN),), result_scope="call",
+        cache=CachePolicy(True, ("utterance", "history", "previous_signals")),
+    )
+
+    async def analyze(name, snapshot, dependencies):
+        calls.append(snapshot.turn)
+        await release.wait()
+        return Result(CommunicationState(() if snapshot.current.text == "恢复" else ("简短",)))
+
+    call = CallScheduler("test", plan(rule), analyze)
+    try:
+        call.begin("a", "请简短")
+        call.finish("a", interrupted=False)
+        assert call.cache_size == 0
+        release.set()
+        await call.wait_settled()
+        assert call.cache_size == 1
+        second = call.begin("b", "恢复")
+        assert second.snapshot.signals == ("简短",)
+        call.finish("b", interrupted=False)
+        await call.wait_settled()
+        third = call.begin("c", "请简短")
+        assert not third.snapshot.signals
+        await call.wait_settled()
+        call.finish("c", interrupted=False)
+        assert calls == [1, 2]
+        assert call.begin("d", "好").snapshot.signals == ("简短",)
+    finally:
+        await call.close()
+
+
+async def test_dependency_is_resolved_before_lookup_and_changes_the_key():
+    calls = []
+
+    async def analyze(name, snapshot, dependencies):
+        calls.append((name, snapshot.turn))
+        if name == "parent":
+            return Result(Intent(("保留" if snapshot.turn < 3 else "撤销",), False))
+        return Result(dependencies["parent"])
+
+    intent = replace(
+        example().rules["intent"], depends_on=("parent",),
+        cache=CachePolicy(True, ("utterance", "last_assistant_message", "dependencies")),
+    )
+    call = CallScheduler("test", plan(Rule("parent", on_demand=True), intent), analyze)
+    try:
+        for i, expected in enumerate(["保留", "保留", "撤销"], 1):
+            reply = call.begin(str(i), "好")
+            assert await reply.request(["intent"]) == [Intent((expected,), False)]
+            call.finish(str(i), interrupted=False)
+        assert calls == [
+            ("parent", 1), ("intent", 1), ("parent", 2), ("parent", 3), ("intent", 3),
+        ]
+    finally:
+        await call.close()
+
+
+async def test_replaced_execution_protected_by_old_child_cannot_write_cache():
+    release, started = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def analyze(name, snapshot, dependencies):
+        calls.append((snapshot.turn, name))
+        if name == "intent" and snapshot.turn == 1:
+            started.set()
+            await release.wait()
+        return Result(Intent((str(snapshot.turn),), False))
+
+    intent = replace(example().rules["intent"], execution_policy=ExecutionPolicy.LATEST)
+    child = Rule("child", on_demand=True, depends_on=("intent",), result_scope="call")
+    call = CallScheduler("test", plan(intent, child), analyze)
+    try:
+        async with asyncio.timeout(1):
+            old = call.begin("a", "旧")
+            waiting = asyncio.create_task(old.request(["child"]))
+            await started.wait()
+            newer = call.begin("b", "新")
+            await newer.request(["intent"])
+            call.finish("b", interrupted=False)
+            release.set()
+            assert await waiting == [Intent(("1",), False)]
+            call.finish("a", interrupted=False)
+            assert call.cache_size == 1
+            again = call.begin("c", "旧")
+            assert await again.request(["intent"]) == [Intent(("3",), False)]
+            assert (3, "intent") in calls
+    finally:
+        release.set()
+        await call.close()

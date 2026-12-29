@@ -4,7 +4,7 @@ import pytest
 import yaml
 
 from voice_agent.bootstrap.scheduling import Capability, load_schedule, parse_schedule
-from voice_agent.domain.scheduling.plan import EventKind, Plan, Rule, Trigger
+from voice_agent.domain.scheduling.plan import EventKind, ExecutionPolicy, Plan, Rule, Trigger
 
 
 EXAMPLE = Path(__file__).resolve().parents[2] / "scheduling.example.yaml"
@@ -23,9 +23,144 @@ def test_example_resolves_per_node_options_and_relative_path(monkeypatch, tmp_pa
     assert not any(r.prefetch for r in config.plan.rules.values())
     assert config.models["needs"].max_output_tokens == 256
     assert config.models["needs"].temperature == 0.1
+    intent = config.plan.rules["intent"]
+    assert intent.required and intent.result_scope == "turn"
+    assert intent.execution_policy is ExecutionPolicy.PARALLEL
+    assert intent.max_concurrency == 2 and intent.backup_prompt
+    assert intent.cache.enabled and intent.cache.ttl_seconds == 0
+    assert intent.cache.key_fields == ("utterance", "last_assistant_message")
+    for name in ("communication_state", "needs"):
+        rule = config.plan.rules[name]
+        assert rule.result_scope == "call" and not rule.required
+        assert rule.execution_policy is ExecutionPolicy.LATEST
+        assert not rule.cache.enabled
     assert not config.plan.periods
     with pytest.raises(TypeError):
         config.plan.rules["extra"] = Rule("extra")
+
+
+def test_legacy_plan_keeps_independent_tasks_and_supplies_default_policy():
+    plan = parse_schedule("""
+enabled: true
+models: {light: {provider: dashscope, model: qwen-flash}}
+agents:
+  intent: {model: light, result_scope: turn, on_demand: true}
+  needs: {model: light, result_scope: call, triggers: [{event: user_turn}]}
+""").plan
+    assert plan.tools == ("intent",)
+    assert plan.select(EventKind.USER_TURN) == ("needs",)
+    assert plan.rules["needs"].result_scope == "call"
+    assert plan.policy.wait_timeout_ms == 500
+    assert plan.policy.execution_timeout_ms == 3000
+    assert plan.policy.max_concurrent_tasks == 10
+    assert plan.policy.max_entries == 100
+    assert plan.policy.backup_prompt.strip()
+    for rule in plan.rules.values():
+        assert not rule.required and not rule.cache.enabled
+        assert rule.execution_policy is ExecutionPolicy.PARALLEL
+        assert rule.max_concurrency is None and rule.backup_prompt is None
+        assert plan.execution_timeout_ms(rule.name) == 3000
+
+
+@pytest.mark.parametrize("wait_ms", [300, 500])
+def test_custom_policy_and_node_overrides_are_independent(wait_ms):
+    data = yaml.safe_load(EXAMPLE.read_text(encoding="utf-8"))
+    data["timeout"] = {"wait_timeout_ms": wait_ms, "execution_timeout_ms": 4200}
+    data["concurrency"]["max_concurrent_tasks"] = 4
+    data["cache"]["max_entries"] = 12
+    data["fallback"]["backup_prompt"] = "请澄清。"
+    data["agents"]["needs"].update(
+        execution_policy="serial", execution_timeout_ms=15000, max_queue_size=3,
+    )
+    data["agents"]["intent"]["cache"] = {
+        "enabled": True, "ttl_seconds": 60,
+        "key_fields": ["history", "last_assistant_message", "utterance"],
+    }
+    plan = parse_schedule(yaml.safe_dump(data)).plan
+    assert plan.policy.wait_timeout_ms == wait_ms
+    assert plan.policy.max_concurrent_tasks == 4 and plan.policy.max_entries == 12
+    assert plan.policy.backup_prompt == "请澄清。"
+    assert plan.execution_timeout_ms("needs") == 15000
+    assert plan.execution_timeout_ms("intent") == 4200
+    assert plan.rules["needs"].execution_policy is ExecutionPolicy.SERIAL
+    assert plan.rules["needs"].max_queue_size == 3
+    cache = plan.rules["intent"].cache
+    assert cache.ttl_seconds == 60
+    assert cache.key_fields == ("history", "last_assistant_message", "utterance")
+
+
+@pytest.mark.parametrize(("path", "value"), [
+    ("timeout", []),
+    ("timeout.wait_timeout_ms", 299),
+    ("timeout.wait_timeout_ms", 501),
+    ("timeout.wait_timeout_ms", 400.0),
+    ("timeout.wait_timeout_ms", True),
+    ("timeout.execution_timeout_ms", 0),
+    ("timeout.execution_timeout_ms", True),
+    ("timeout.unknown", 1),
+    ("concurrency.max_concurrent_tasks", -1),
+    ("concurrency.max_concurrent_tasks", True),
+    ("cache.max_entries", 0),
+    ("cache.max_entries", False),
+    ("fallback.backup_prompt", "  "),
+    ("fallback.backup_prompt", 1),
+    ("agents.intent.required", 1),
+    ("agents.intent.execution_policy", "priority"),
+    ("agents.intent.execution_timeout_ms", None),
+    ("agents.intent.execution_timeout_ms", False),
+    ("agents.intent.max_concurrency", 0),
+    ("agents.intent.max_concurrency", True),
+    ("agents.intent.max_queue_size", 1),
+    ("agents.needs.max_queue_size", 0),
+    ("agents.needs.max_queue_size", True),
+    ("agents.intent.backup_prompt", " "),
+    ("agents.intent.cache.enabled", "false"),
+    ("agents.intent.cache.ttl_seconds", -1),
+    ("agents.intent.cache.ttl_seconds", True),
+    ("agents.intent.cache.key_fields", []),
+    ("agents.intent.cache.key_fields", "utterance"),
+    ("agents.intent.cache.key_fields", ["utterance"]),
+    ("agents.intent.cache.key_fields", ["utterance", "last_assistant_message", "utterance"]),
+    ("agents.intent.cache.key_fields", ["utterance", "last_assistant_message", "known_needs"]),
+    ("agents.intent.cache.key_fields", ["utterance", "last_assistant_message", 1]),
+    ("agents.intent.cache.typo", 42),
+])
+def test_invalid_policy_reports_field_path(path, value):
+    data = yaml.safe_load(EXAMPLE.read_text(encoding="utf-8"))
+    node = data
+    *parents, key = path.split(".")
+    for parent in parents:
+        node = node[parent]
+    node[key] = value
+    with pytest.raises(ValueError) as exc:
+        parse_schedule(yaml.safe_dump(data))
+    assert path in str(exc.value)
+
+
+@pytest.mark.parametrize(("name", "state"), [
+    ("needs", "known_needs"),
+    ("communication_state", "previous_signals"),
+])
+def test_call_scope_cache_requires_role_inputs(name, state):
+    data = yaml.safe_load(EXAMPLE.read_text(encoding="utf-8"))
+    keys = ["utterance", "history"]
+    data["agents"][name]["cache"] = {"enabled": True, "key_fields": keys}
+    with pytest.raises(ValueError, match=f"agents.{name}.cache.key_fields: missing {state}"):
+        parse_schedule(yaml.safe_dump(data))
+    keys.append(state)
+    rule = parse_schedule(yaml.safe_dump(data)).plan.rules[name]
+    assert rule.cache.key_fields == tuple(keys) and rule.cache.ttl_seconds == 0
+
+
+def test_cache_key_must_cover_dependencies_when_present():
+    data = yaml.safe_load(EXAMPLE.read_text(encoding="utf-8"))
+    intent = data["agents"]["intent"]
+    intent["depends_on"] = ["needs"]
+    with pytest.raises(ValueError, match="agents.intent.cache.key_fields: missing dependencies"):
+        parse_schedule(yaml.safe_dump(data))
+    intent["cache"]["key_fields"].append("dependencies")
+    plan = parse_schedule(yaml.safe_dump(data)).plan
+    assert plan.rules["intent"].cache.key_fields[-1] == "dependencies"
 
 
 def test_model_and_agent_overrides_are_local():

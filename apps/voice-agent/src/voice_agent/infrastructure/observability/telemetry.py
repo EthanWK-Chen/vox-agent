@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+import json
 import logging
 import time
 
@@ -19,6 +20,11 @@ logger = logging.getLogger(__name__)
 async def log_runtime_event(event: RuntimeEvent) -> None:
     """调度通知只含标识、耗时、用量和错误类型。"""
     await asyncio.to_thread(logger.info, "[Schedule] %s", event)
+
+
+def log_schedule_summary(summary: dict) -> None:
+    """由 Worker 在事件循环外写入一次，避免与逐条事件共用有界队列。"""
+    logger.info("[ScheduleSummary] %s", json.dumps(summary, ensure_ascii=False, separators=(",", ":")))
 
 
 @dataclass(slots=True)
@@ -83,16 +89,16 @@ class SessionTelemetryTracker:
                 else "n/a"
             )
             logger.info(
-                "[ASR] 识别最终文本 | room=%s elapsed_since_vad_end_ms=%s text=%r",
+                "[ASR] 识别最终文本 | room=%s elapsed_since_vad_end_ms=%s chars=%d",
                 self.room_name,
                 since_vad_end_ms,
-                text,
+                len(text),
             )
         else:
             logger.debug(
-                "[ASR] 识别中间文本 | room=%s text=%r",
+                "[ASR] 识别中间文本 | room=%s chars=%d",
                 self.room_name,
-                text,
+                len(text),
             )
 
     def on_agent_state_changed(self, ev: agents.AgentStateChangedEvent) -> None:
@@ -131,10 +137,10 @@ class SessionTelemetryTracker:
             text = (item.text_content or "").strip()
             if text:
                 logger.info(
-                    "[LLM] 生成回复文本 | room=%s interrupted=%s text=%r",
+                    "[LLM] 生成回复文本 | room=%s interrupted=%s chars=%d",
                     self.room_name,
                     getattr(item, "interrupted", False),
-                    text,
+                    len(text),
                 )
 
     def on_metrics_collected(self, ev: agents.MetricsCollectedEvent) -> None:
@@ -240,11 +246,17 @@ class SessionTelemetryTracker:
             )
 
     def on_error(self, ev: agents.ErrorEvent) -> None:
+        # SDK 包装异常可能携带请求正文、服务端回显和凭证，禁止格式化异常对象。
+        cause = getattr(ev.error, "error", None)
+        status = getattr(cause, "status_code", None)
+        recoverable = getattr(ev.error, "recoverable", None)
         logger.error(
-            "[Error] 语音管道组件异常 | room=%s source=%s error=%s",
+            "[Error] 语音管道组件异常 | room=%s source=%s error=%s status=%s recoverable=%s",
             self.room_name,
             type(ev.source).__name__,
-            ev.error,
+            type(cause if cause is not None else ev.error).__name__,
+            status if type(status) is int else None,
+            recoverable if type(recoverable) is bool else None,
         )
 
 
@@ -261,12 +273,13 @@ def log_room_joined(room_name: str, job_id: str, connect_ms: float) -> None:
 def log_metadata_parsed(room_name: str, script: CallScript) -> None:
     """记录从房间元数据解析出的话术配置。"""
     logger.info(
-        "[Metadata] Metadata 解析结果 | room=%s used_fallback=%s voice=%r greeting=%r system_prompt=%r",
+        "[Metadata] Metadata 解析结果 | room=%s used_fallback=%s voice=%r "
+        "greeting_chars=%d system_prompt_chars=%d",
         room_name,
         script.used_fallback,
         script.voice or "default",
-        script.greeting,
-        script.system_prompt,
+        len(script.greeting),
+        len(script.system_prompt),
     )
 
 

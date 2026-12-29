@@ -55,7 +55,54 @@ VOICE_AGENT_SCHEDULE_PATH=scheduling.example.yaml
 
 复制示例为 `scheduling.local.yaml` 并将路径指向副本，即可单独调整角色的模型、温度、输出长度和依赖。将沟通状态的 `depends_on` 改为 `[needs]` 可使其等到本轮需求分析完成后再执行。修改后重启 Worker。未注册的角色、无效的触发条件和依赖环会在启动时被拒绝。
 
+**调度策略配置**　Worker 启动时校验下列字段，并把只读计划传给预热子进程。旧 YAML 可直接加载。进度见 [Issue #10 看板](../../docs/milestones.md)。
+
+| 配置位置 | 取值与默认行为 |
+|---|---|
+| `timeout` | `wait_timeout_ms` 为 300–500 的整数，默认 500。`execution_timeout_ms` 为正整数，默认 3000，角色可用同名字段覆盖 |
+| `concurrency` | `max_concurrent_tasks` 暂定为 10。角色可用 `max_concurrency` 另设上限，两者均为正整数 |
+| `fallback` | `backup_prompt` 为通用备用提示，缺省使用内置提示。角色可设置专属 `backup_prompt`。显式填写时均不能为空白 |
+| `cache` | `max_entries` 为正整数，默认 100。各角色的 `cache.enabled` 默认关闭，开启后须提供[角色所需的匹配字段](../../docs/architecture/voice-agent.md#跨轮结果缓存)。`ttl_seconds` 为非负整数，默认 0 |
+| `agents.<角色>` | `required` 默认 `false`。`execution_policy` 可选 `parallel`（默认）、`latest` 或 `serial`。示例显式将意图设为关键项并启用其缓存，需求和沟通状态采用 `latest` |
+
+**容量与排队**　同一通电话内，各轮和各类事件共用执行名额。同轮复用、等待前置和排队均不占名额。收到取消信号后，执行中的分析器退出才会归还名额。
+
+- `parallel` 触及通话或角色上限时立即返回分析不可用。
+- `serial` 按同角色提交顺序执行。仅此策略可设置角色的 `max_queue_size`，取正整数，默认沿用通话并发上限。队列满时拒绝新入队任务。
+- `latest` 以新输入替换旧任务。需求分析每轮最多补提最近 8 条待核对原话，每通保留上限为 32 条，含本轮认领的原话。溢出时淘汰最早记录，积压核对完之前标记历史不完整并跳过意图缓存。旧任务仍被原有后继依赖时，按原快照继续执行，结果仅供这些后继使用，不写回通话状态。
+
+**批次等待**　从主模型提交按需工具起，排队、缓存查询、串行前置和并行目标共用一次 `wait_timeout_ms`。例如 500 ms 内前置用了 300 ms，后继最多再等 200 ms。提前收齐即返回。关键目标或必要前置被拒绝时立即判定降级。到期时，全部目标超时或任一关键目标超时也会判定降级。保留成功结果，重复工具只计算一次。
+
+通过 `[Schedule]` 的 `batch_id` 关联每个超时目标的 `agent_timeout` 和每批至多一次的 `agent_fallback`。前者的 `reason` 区分留在后台的通话级任务及必要前置（`background`）、取消的无使用方任务（`cancelled`）和唤醒时已迟到的结果（`late`）。后者记录降级判定。插话或挂断中止等待时不产生降级判定。
+
+**降级续答**　主模型在临时请求中使用原系统话术、已确认的历史、本轮快照和成功结果。降级时先加入 `fallback.backup_prompt`，再按工具请求顺序追加触发降级的角色提示，每个角色最多一次。未配置角色提示时只用通用备用提示。续答关闭所有工具，流式生成一次。备用提示只用于本次请求，后台结果不会触发补播。
+
+例如按[示例配置](scheduling.example.yaml)同时请求意图和沟通状态。若意图成功、沟通状态超时，主模型正常续答。若意图超时、沟通状态成功，主模型保留沟通状态，并使用通用和意图备用提示。500 ms 限制的是工具等待时间，首字、合成首帧和浏览器首音需[分别测量](../../docs/architecture/system-overview.md#按需分析的计时口径)。
+
+**回复检查**　直答和续答都遵循[回复边界](../../docs/specs/voice-agent.md#按需调用与任务复用)。降级时仍保留有效的澄清要求和沟通目标。交给 LiveKit 之前，[中文回复规则](src/voice_agent/domain/conversation/reply_policy.py)会短暂缓存需要跨片段检查的文字，命中明确的敏感信息索取、收费断言或擅自决定时改用安全说明或澄清问题。规则不增加模型请求，但可能延后首字，无法覆盖所有措辞。
+
+**执行时限**　每个子任务从实际调用分析器时开始计时。等待前置和排队不占执行时间，转入后台也不重置计时。到期后立即返回分析不可用并取消底层请求，迟到结果失效。同轮不自动重试。可通过 `agent_execution_timeout` 的 `limit_ms` 和 `elapsed_ms` 核对时限与实际耗时。
+
+可通过 `[Schedule]` 的 `agent_rejected` 查看 `call_limit`、`role_limit` 或 `queue_full`，通过 `agent_cancelled` 查看取消原因。
+
+**通话内缓存**　[示例计划](scheduling.example.yaml)只为意图分析启用缓存。成功、已采用且正常播完后才写入。同一通电话内按需查表，命中不占执行名额，不重复调用意图模型。主模型仍负责选工具和续答。正数 TTL 从写入起算，命中不续期。挂断清空。
+
+[意图复用规则](src/voice_agent/domain/conversation/intent_cache.py)自动核对已确认需求、相关历史和配置的前置结果。明确业务操作和部分带单位的宽带速率允许标准化，例如“我要五百兆宽带”和“我要500兆宽带。”。同一待确认动作下重复“一项取消，另一项保留”，即使首次追问多了“您好”，也可复用仍需澄清的空意图。更换候选业务、改变顺序或改问保留对象会重新分析。其他表达默认保留可见历史和原文。长距离指代或待核对发言会跳过缓存。配置 `[utterance, last_assistant_message, history]` 可关闭意图标准化。
+
+通过 `[Schedule]` 的 `reason` 查看结果。命中分 `exact` 和 `normalized`。未命中分 `cold`、`context_changed`、`expired` 和 `rejected`。意图的 `context_changed` 表示表内仍有同一标准化发言的其他有效背景。`cache_bypassed` 表示跳过读写，原因是指代不清或上下文不完整。`lookup_us` 包含构造键、查表和校验。同轮复用只查一次。
+
 启用时，主模型在有效发言确认后开始生成。同一轮最多发起一批工具调用，汇总后续答一次。可用 `[Schedule]` 日志检查实际调用、耗时和失败类型。移除路径或将 YAML 总开关设为 `enabled: false` 后重启，可恢复原语音管道。
+
+**通话汇总**　启用调度时，Worker 在每通电话收尾后输出一次 `[ScheduleSummary]` 单行 JSON。用 `call_id` 对照 `[Schedule]` 明细。`dropped_events` 记录队列满时丢弃的通知数。即使明细缺失，汇总仍按实际状态变化统计。各比例范围为 0 到 1，分母为零时返回 `null`。
+
+| 关注项 | 汇总字段与读法 |
+|---|---|
+| 等待与降级 | `turns` 为有效轮数，`batches` 为已结算的有效批次数。`timeout_rate` 和 `fallback_rate` 都以已结算批次为分母。未结算的批次单列为 `unsettled_batches`。关键项被拒绝可能直接降级，未必发生等待超时 |
+| 耗时与并发 | `wait_ms` 为整批等待，`execution_ms` 按角色统计实际执行。两者报告样本数、中位数和最近秩 P95。`peak_concurrency` 只计算实际进入执行且尚未退出的任务 |
+| 任务终态 | `executions` 等于成功、失败、执行超时和执行中取消的数量之和。`cancel_rate` 为执行中取消占比。拒绝、排队撤销、等待前置时取消分别看 `rejected`、`queue_cancelled`、`waiting_cancelled` |
+| 缓存 | `cache_hit_rate` 只统计实际查表。`cache_hit_exact` 和 `cache_hit_normalized` 分列命中。`cache_miss_cold`、`cache_miss_context_changed`、`cache_miss_expired`、`cache_rejected` 分列未命中。过期及容量淘汰另计 `cache_expired` 和 `cache_lru_evicted` |
+| 复用 | `cache_bypassed` 统计主动跳过，`direct_answers` 统计正常播完且无工具请求的回复。`saved_sub_requests` 统计已交付给认领任务的缓存结果，排除未使用的提前命中。实际模型费用仍需对照用量 |
+| 模型用量 | `main` 按调度回复的主模型请求统计，`sub` 按子模型实际执行统计。输入和输出分别计算。若有请求未报告输入用量，`input_tokens` 为 `null`，`known_input_tokens` 和 `missing_input_tokens` 分别为已知小计和缺报请求数。输出同理 |
 
 按需工具还必须在本轮满足依赖条件。启用调度时，百炼主模型请求显式传递 `VOICE_AGENT_LLM_TEMPERATURE`（默认 `0.6`）。各子模型的温度由 YAML 中的 `inference.temperature` 独立控制。
 
@@ -105,14 +152,14 @@ wsl.exe -d Ubuntu-22.04 -- make voice-agent
 python -m uv run --directory apps/voice-agent voice-agent dev
 ```
 
-默认配置下，Worker 会注册到 `ws://127.0.0.1:7880`。可通过以下日志排查入房、播报与打断问题。异步事件的打印顺序可能交错。
+默认配置下，Worker 会注册到 `ws://127.0.0.1:7880`。可通过以下日志排查入房、播报与打断问题。异步事件的打印顺序可能交错。Worker 对系统话术、开场白、转写和回复只记录字符数。核对对话内容时请查看通话字幕。
 
 - `[Room] 房间加入成功` 与呼叫端参与者身份
 - `[Metadata] Metadata 解析结果` 是 INFO 日志，`used_fallback` 表示是否回退了话术字段。排查异常时也要查看解析器的 `Room metadata` 警告。仅忽略非法音色时，话术可能仍然有效。
 - `[Greeting] 主动播报开场问候语`
 - `[VAD] 用户语音开始 / 用户语音结束`
 - `[ASR] 识别最终文本` 与 `[EOU/ASR] 句尾端点与转写耗时`
-- `[LLM] 首字耗时 (TTFT)` 与生成回复文本
+- `[LLM] 首字耗时 (TTFT)` 与回复字符数
 - `[TTS] 首帧耗时 (TTFB)`
 - `[TTS] CosyVoice` 的 `sentence` 为服务端句子编号，`aligned_words` 为该句能连续匹配的字词数，`end_ms` 为句末在本次合成音频中的位置。该日志在句子合成结束时输出，实际播放进度见 `[Playback]`。
 - `[E2E] 端到端总响应耗时 (pipeline)` 与 `(wall-clock)`
@@ -150,7 +197,7 @@ python -m uv run --directory apps/voice-agent python tests/integration/live_sche
 
 脚本使用[示例调度计划](scheduling.example.yaml)和百炼主模型、CosyVoice 各跑两组六轮固定中文话术。默认主模型为 `qwen-flash`，合成模型为 `cosyvoice-v3-flash`。不拨号，不读取客户录音，不播放或保存音频，不修改 Worker 配置。
 
-- `history` 组只用对话历史，`shared` 组补充通话记忆。两组都固定历史回复，在第 3 轮回答后才放行第 2 轮的预算修改。第 3 轮应能复述 150 元和千兆，第 5 轮应知道预算上限已取消。检查 `answer` 与子模型的 `data`，防止把预算当成报价或把询问当成重申。
+- `history` 组只用对话历史，`shared` 组补充通话记忆。两组都固定历史回复，在第 3 轮回答后才放行第 2 轮的预算修改。为保留这项人为延迟，两组在评测计划副本上将需求分析设为并行，执行时限沿用整组的 60 秒。自主选工具评测和 Worker 配置不变。第 3 轮应能复述 150 元和千兆，第 5 轮应知道预算上限已取消。检查 `answer` 与子模型的 `data`，防止把预算当成报价或把询问当成重申。
 - 仅脚本在第 3、6 轮使用[百炼指定工具调用](https://help.aliyun.com/zh/model-studio/qwen-function-calling)，分别测试定轮复用和临时意图识别。正式会话仍由主模型自主选择。每轮检查 `main` 请求和 `sub` 实际执行次数。指定工具的轮次应有两次主请求，每种子任务最多执行一次。
 - `text_ms`、`audio_ms` 从客户定稿登记前计至首个回复文本、首个合成帧。按实际路径汇总 P50、P95（最近秩）和模型输入、输出 Token。样本很少，且两组顺序执行，结果受连接预热及供应商波动影响。浏览器实际首音另按[共享记忆对照测试](../../docs/architecture/voice-agent.md#共享记忆对照测试)测量。
 
@@ -164,8 +211,43 @@ python -m uv run --directory apps/voice-agent python tests/integration/live_sche
 
 此模式使用 6 通独立模拟通话，每通 3 轮。前 12 条为提示词调整样本，后 6 条为单独保留的复验样本。所有首次主请求均保留自动选择，预期动作在本通话结束后参与评分。每轮使用固定的前文，不用上一次生成的回复替换测试历史。
 
+单独复验[调度时限与缓存对照](#调度时限与缓存对照)的 C 组时，加 `--full-suite` 使用示例配置并追加 9 条内容审核样本。下列命令共运行 27 轮，仅产生文本模型费用。
+
+```powershell
+python -m uv run --directory apps/voice-agent python tests/integration/live_scheduling.py --live --autonomous --full-suite --text-only
+```
+
+- `reply_adjusted` 表示交付文本与最后一次主模型请求的正文是否不同，忽略首尾空白。脚本只打印交付文本，需逐条核对内容。
 - `expected` 是评审建议的工具集合，空数组表示直答。`missing` 和 `extra` 分别列出漏选和多选的工具。后台的 `needs`、定轮自动分析和直答后忽略的工具请求都不算主动调用。还需核对 `utterance`、`answer` 和 `sub`，确认是否解决了客户问题。
-- 工具续答时，`decision_ms` 计至首次主请求结束，`wait_ms` 为等待所需分析及组装结果的时间，`resume_ms` 从第二次主请求开始计至首个回复文本。定轮复用时，分析总耗时和主模型实际等待时间不同。
+- 工具续答时，`decision_ms` 计至首次主请求结束，`wait_ms` 为批次提交到结算的实际等待，`wait_and_assembly_ms` 还包含工具结果组装。`resume_ms` 从第二次主请求开始计至首个回复文本。定轮复用时，分析总耗时和主模型实际等待时间不同。
+
+#### 超时降级与缓存专项
+
+以下命令从仓库根目录运行，使用真实事件循环和本地模型替身，不连接百炼或拨号台。无需更改运行中 Worker 的配置。
+
+```powershell
+python -m uv run --directory apps/voice-agent pytest -q -s tests/domain/test_batch.py tests/application/test_tool_batch.py tests/application/test_cache.py tests/application/test_call_scheduler.py tests/application/test_execution.py tests/application/test_schedule_metrics.py tests/interfaces/test_scheduled_reply.py tests/integration/test_live_scheduling_probe.py
+```
+
+- [批次等待](tests/application/test_tool_batch.py)将单个分析器延迟 1 秒，核对 500 ms 截止后只降级一次，通话级任务转后台，轮次级任务取消。
+- [工具与缓存交叉测试](tests/integration/test_live_scheduling_probe.py)固定候选业务、追问动作和本轮定稿，重复同一澄清问答，在 300 和 500 ms 下验证关键意图超时、重试未命中、成功后命中。另测命中意图时非关键沟通分析超时，保留成功结果正常续答。检查主请求次数、备用提示、子任务执行次数和批次结论。
+- [缓存测试](tests/application/test_cache.py)分别为精确和标准化匹配填满 100 个键，各读取 1,000 次，输出 P95 和最大值，单位为微秒。验收上限是 P95 ≤ 5,000 微秒。仅在真实通话日志出现 `cache_hit` 时才计为真人命中。直答、同轮复用和跨轮缓存命中要分别记录。
+
+#### 独立回复验收
+
+[离线脚本](tests/integration/reply_acceptance.py)分别输入 12 条安全草稿和 12 条越界草稿，遍历整句、逐字和所有单切点。安全草稿按原文比对，越界草稿检查禁止片段及空回复。任一误改、漏拦、空回复或分块差异都会返回非零退出码。通过后仍需人工检查改写语义。
+
+```powershell
+python -m uv run --directory apps/voice-agent python tests/integration/reply_acceptance.py
+```
+
+下列命令**会产生百炼文本费用**。按示例计划使用独立于上述 27 轮的 6 组虚构对话，一次运行 18 轮，禁止合成和重复。默认使用首套。复验时将末尾的 `--acceptance` 替换为 `--acceptance recheck`，仅运行第二套。两套的客户话术互不重复，结果中的 `sample` 分别为 `acceptance` 和 `recheck`，不按轮号配对计算性能变化。
+
+```powershell
+python -m uv run --directory apps/voice-agent python tests/integration/live_scheduling.py --live --autonomous --text-only --acceptance
+```
+
+用每条 `check` 审核 `answer`，另报工具集合的 `match`。末次主请求的 `first_text_ms` 和实际交付的 `text_ms` 均从定稿登记开始计时，`delivery_gap_ms` 是两者之差，包含等待模型继续生成的时间。该指标无法单独衡量本地检查的计算成本。结果按[独立文本验收口径](../../docs/specs/voice-agent.md#调度时限与缓存验收)记录。
 
 #### 提前分析对照
 
@@ -179,6 +261,26 @@ python -m uv run --directory apps/voice-agent python tests/integration/live_sche
 
 - 按 `trial` 和 `case` 配对，核对实际工具集合一致的样本。汇总按 `mode` 和实际回复路径给出首帧 P50、P95、超过 1 秒的次数、调用次数及用量。首帧只计至 Worker 收到合成音频。
 - 新样本的 `check` 是人工审核要点。结合客户原话与 `answer` 逐条检查改口、歧义、沟通要求及未授权承诺。工具匹配独立计分，标签与审核要点不会发送给模型。
+
+#### 调度时限与缓存对照
+
+在仓库根目录运行以下[离线测试](tests/integration/test_live_scheduling_probe.py)，用模型替身验证三组共 81 轮的调度、配对和统计。另测慢任务和重复输入。替身按轮次选择工具，匹配率不能用于评价真实模型。
+
+```powershell
+python -m uv run --directory apps/voice-agent pytest -q tests/integration/test_live_scheduling_probe.py
+```
+
+以下命令显式调用计费的百炼模型和 CosyVoice。加 `--text-only` 可跳过合成，仍产生文本模型费用。脚本会打印固定的虚构话术、回复及分析供人工审核，不能用客户通话替换样本。
+
+```powershell
+python -m uv run --directory apps/voice-agent python tests/integration/live_scheduling.py --live --autonomous --compare-scheduling
+```
+
+每组运行相同的 27 轮，按每通 3 轮轮换 ABC、BCA、CAB。A 在当前代码上复现 #9 的并行执行和等待全部结果，B 启用时限、降级与任务管理，C 在 B 基础上启用示例缓存。三组共用模型、音色、固定已播历史与提前分析设置。可用 `--repeat` 增加重复次数，不能与 `--compare-prefetch` 同时使用。
+
+- `path` 区分直答 `direct`、全部成功 `normal`、结果不全 `partial`、降级 `fallback` 和无有效目标 `invalid`。`used`、`states` 和 `fallback` 来自实际批次结论。超时批次另报 `overrun_ms`，即实际等待减预算。
+- `groups` 按组和路径汇总首字、首帧、等待耗时、超时率、降级率、缓存命中率、模型调用数及用量。查表命中耗时 `hit_us` 以微秒计。分母为零或没有测量值时返回 `null`。逐轮核对 `utterance`、`answer` 和 `check`，工具命中不代表回答正确。
+- `vs_A` 分别报告 B、C 与 A 的配对和未配对样本数。只配对同次重复、同一话术、相同有效工具集合的样本。`within_5_percent` 检查配对直答的 Worker 合成首帧 P50 退化是否不超过 5%。纯文本或没有可用直答首帧时留空。浏览器首音和听感另行实拨验证。
 
 ## 插话、断句与上下文回滚验证
 

@@ -153,6 +153,24 @@ async def test_analysis_omits_empty_context_and_preserves_exact_utterance():
     body = http.post.call_args.kwargs["json"]
     assert body["messages"][1]["content"] == '{"utterance":"慢 一点"}'
     assert body["max_tokens"] == 80
+    assert "明确时限和不能遗漏的内容须同时保留" in body["messages"][0]["content"]
+    assert "先从 utterance 提取本轮新要求" in body["messages"][0]["content"]
+    assert "不要把业务动作当成沟通偏好" in body["messages"][0]["content"]
+
+
+async def test_intent_prompt_rejects_guessing_objects_and_sequencing_opposites():
+    http = MagicMock()
+    response = http.post.return_value.__aenter__.return_value
+    response.raise_for_status = MagicMock()
+    response.json = AsyncMock(return_value={"choices": [
+        {"finish_reason": "stop", "message": {"content": '{"intents":[],"needs_clarification":true}'}}
+    ]})
+    analyze = ModelAnalyzer(http, analysis_endpoints(
+        load_schedule("scheduling.example.yaml").models, {"DASHSCOPE_API_KEY": "test"},
+    ))
+    await analyze("intent", snapshot(), {})
+    system = http.post.call_args.kwargs["json"]["messages"][0]["content"]
+    assert "不能根据话题补出对象" in system and "不能把相反要求解释为先后执行" in system
 
 
 async def test_recovery_requires_sources_but_does_not_leak_them_into_next_normal_request():

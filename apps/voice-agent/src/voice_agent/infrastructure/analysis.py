@@ -15,7 +15,8 @@ from voice_agent.domain.conversation.memory import (
 
 _PROMPTS = {
     "intent": (
-        '若同一操作既肯定又否定、前后冲突或指代不明，不采信其中任一说法，'
+        '仅提取客户明确的动作和对象。不能根据话题补出对象，不能把相反要求解释为先后执行。'
+        '客户否定的话题不能作为操作对象。动作矛盾、无法确定某个指代或不知道两项是否相同，'
         '必须返回{"intents":[],"needs_clarification":true}。'
         '否则 intents 列出本轮意图短语，needs_clarification 为 false。'
         '有事离开只表示结束本次通话，不表示同意办理。'
@@ -27,7 +28,9 @@ _PROMPTS = {
     ),
     "communication_state": (
         '仅输出 signals，中文短语数组概括客户的时间、语速和详略偏好，'
-        '保留 previous_signals 中仍有效的项。赶时间不代表生气。'
+        '先从 utterance 提取本轮新要求，再合并 previous_signals 中仍有效的偏好。'
+        '明确时限和不能遗漏的内容须同时保留。赶时间不等于要求加快语速。'
+        '听不清时保留放慢语速的要求。不要把业务动作当成沟通偏好。'
         '无新信息返回{"signals":null}，明确全部解除返回{"signals":[]}。'
     ),
 }

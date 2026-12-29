@@ -35,7 +35,7 @@ class LiveKitSession:
 
     def say(self, text: str, *, allow_interruptions: bool) -> None:
         logger.info(
-            "[Greeting] 主动播报开场问候语 | room=%s allow_interruptions=%s text=%r",
-            self.room_name, allow_interruptions, text,
+            "[Greeting] 主动播报开场问候语 | room=%s allow_interruptions=%s chars=%d",
+            self.room_name, allow_interruptions, len(text),
         )
         self.session.say(text, allow_interruptions=allow_interruptions)

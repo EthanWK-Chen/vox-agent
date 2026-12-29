@@ -7,7 +7,9 @@ from typing import Mapping
 
 import yaml
 
-from voice_agent.domain.scheduling.plan import EventKind, Plan, Rule, Trigger
+from voice_agent.domain.scheduling.plan import (
+    CachePolicy, EventKind, ExecutionPolicy, Plan, Rule, SchedulePolicy, Trigger,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -15,13 +17,24 @@ class Capability:
     scope: str
     events: frozenset[EventKind] = frozenset({EventKind.USER_TURN, EventKind.ROUND})
     can_prefetch: bool = False
+    required_cache_fields: frozenset[str] = frozenset()
+    optional_cache_fields: frozenset[str] = frozenset()
 
 
 # 三种通用分析均需要非空的客户定稿。其他生命周期事件可绑定支持无发言输入的能力。
 CAPABILITIES = MappingProxyType({
-    "intent": Capability("turn", can_prefetch=True),
-    "needs": Capability("call"),
-    "communication_state": Capability("call", can_prefetch=True),
+    "intent": Capability(
+        "turn", can_prefetch=True,
+        required_cache_fields=frozenset({"utterance", "last_assistant_message"}),
+        optional_cache_fields=frozenset({"history"}),
+    ),
+    "needs": Capability(
+        "call", required_cache_fields=frozenset({"utterance", "history", "known_needs"}),
+    ),
+    "communication_state": Capability(
+        "call", can_prefetch=True,
+        required_cache_fields=frozenset({"utterance", "history", "previous_signals"}),
+    ),
 })
 
 
@@ -113,8 +126,47 @@ def _inference(base: ModelConfig, entry: object, path: str) -> ModelConfig:
     return ModelConfig(base.provider, base.model, temperature, limit)
 
 
+def _policy(data: dict) -> SchedulePolicy:
+    timeout = _mapping(data.get("timeout", {}), "timeout", {"wait_timeout_ms", "execution_timeout_ms"})
+    concurrency = _mapping(data.get("concurrency", {}), "concurrency", {"max_concurrent_tasks"})
+    cache = _mapping(data.get("cache", {}), "cache", {"max_entries"})
+    fallback = _mapping(data.get("fallback", {}), "fallback", {"backup_prompt"})
+    return SchedulePolicy(**timeout, **concurrency, **cache, **fallback)
+
+
+def _cache(entry: object, path: str, capability: Capability, has_parents: bool) -> CachePolicy:
+    data = _mapping(entry, path, {"enabled", "key_fields", "ttl_seconds"})
+    enabled = _flag(data.get("enabled", False), f"{path}.enabled")
+    ttl = data.get("ttl_seconds", 0)
+    if type(ttl) is not int or ttl < 0:
+        raise ValueError(f"{path}.ttl_seconds: expected nonnegative integer")
+    fields = data.get("key_fields", [])
+    if not isinstance(fields, list):
+        raise ValueError(f"{path}.key_fields: expected list")
+    keys = tuple(_text(key, f"{path}.key_fields[{i}]") for i, key in enumerate(fields))
+    allowed = capability.required_cache_fields | capability.optional_cache_fields
+    if enabled and not allowed:
+        raise ValueError(f"{path}.enabled: unsupported for this agent")
+    if has_parents:
+        allowed = allowed | {"dependencies"}
+    if len(set(keys)) != len(keys):
+        raise ValueError(f"{path}.key_fields: duplicate field")
+    for index, key in enumerate(keys):
+        if key not in allowed:
+            raise ValueError(f"{path}.key_fields[{index}]: unsupported field {key}")
+    if enabled:
+        if not keys:
+            raise ValueError(f"{path}.key_fields: expected nonempty list")
+        missing = capability.required_cache_fields.difference(keys)
+        if missing:
+            raise ValueError(f"{path}.key_fields: missing {', '.join(sorted(missing))}")
+    return CachePolicy(enabled, keys, ttl)
+
+
 _NODE_FIELDS = {
     "model", "enabled", "inference", "result_scope", "triggers", "on_demand", "depends_on", "prefetch",
+    "required", "execution_policy", "max_concurrency", "max_queue_size", "execution_timeout_ms",
+    "backup_prompt", "cache",
 }
 
 
@@ -128,9 +180,12 @@ def parse_schedule(
         mark = getattr(exc, "problem_mark", None)
         suffix = f" at line {mark.line + 1}" if mark else ""
         raise ValueError(f"Invalid scheduling YAML{suffix}") from None
-    data = _mapping(root, "schedule", {"enabled", "models", "agents"})
+    data = _mapping(root, "schedule", {
+        "enabled", "models", "agents", "timeout", "concurrency", "fallback", "cache",
+    })
     if not _flag(data.get("enabled"), "enabled"):
         return None
+    policy = _policy(data)
     models = {
         alias: _model(alias, entry)
         for alias, entry in _mapping(data.get("models"), "models").items()
@@ -164,14 +219,38 @@ def parse_schedule(
         prefetch = _flag(node.get("prefetch", False), f"{path}.prefetch")
         if prefetch and not capability.can_prefetch:
             raise ValueError(f"{path}.prefetch: unsupported for this agent")
+        try:
+            execution = ExecutionPolicy(node.get("execution_policy", "parallel"))
+        except ValueError as exc:
+            raise ValueError(f"{path}.execution_policy: expected parallel, latest or serial") from exc
         rules[name] = Rule(
             name=name,
             prefetch=prefetch,
             triggers=bindings,
             on_demand=_flag(node.get("on_demand", False), f"{path}.on_demand"),
             depends_on=tuple(_text(p, f"{path}.depends_on") for p in parents),
+            result_scope=capability.scope,
+            required=_flag(node.get("required", False), f"{path}.required"),
+            execution_policy=execution,
+            max_queue_size=(
+                _positive(node["max_queue_size"], f"{path}.max_queue_size")
+                if "max_queue_size" in node else None
+            ),
+            max_concurrency=(
+                _positive(node["max_concurrency"], f"{path}.max_concurrency")
+                if "max_concurrency" in node else None
+            ),
+            execution_timeout_ms=(
+                _positive(node["execution_timeout_ms"], f"{path}.execution_timeout_ms")
+                if "execution_timeout_ms" in node else None
+            ),
+            backup_prompt=(
+                _text(node["backup_prompt"], f"{path}.backup_prompt")
+                if "backup_prompt" in node else None
+            ),
+            cache=_cache(node.get("cache", {}), f"{path}.cache", capability, bool(parents)),
         )
-    return ScheduleConfig(Plan(rules), MappingProxyType(selected))
+    return ScheduleConfig(Plan(rules, policy), MappingProxyType(selected))
 
 
 def load_schedule(

@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from livekit import agents
 from livekit.agents import llm, metrics
+from livekit.agents.llm.llm import LLMError
 from livekit.plugins import aliyun, cartesia, deepgram, openai, volcengine
 import pytest
 
@@ -120,6 +121,21 @@ def test_load_local_silero_vad() -> None:
     assert vad_model is not None
 
 
+def test_pipeline_error_keeps_only_diagnostic_metadata(caplog):
+    error = agents.APIStatusError("SYNTHETIC_ECHO_TEXT", status_code=400, body="SYNTHETIC_BODY")
+    event = agents.ErrorEvent(source=object(), error=LLMError(
+        timestamp=0, label="SYNTHETIC_LABEL", recoverable=False, error=error,
+    ))
+    tracker = SessionTelemetryTracker("room")
+    tracker.on_error(event)
+    assert "error=APIStatusError status=400 recoverable=False" in caplog.text
+    tracker.on_error(SimpleNamespace(source=object(), error=SimpleNamespace(
+        error=SimpleNamespace(status_code="SYNTHETIC_CODE"), recoverable="SYNTHETIC_FLAG",
+    )))
+    assert "status=None recoverable=None" in caplog.text
+    assert "SYNTHETIC" not in caplog.text
+
+
 def test_early_final_does_not_measure_delay_from_previous_speech(caplog: pytest.LogCaptureFixture) -> None:
     tracker = SessionTelemetryTracker(room_name="two-turns")
     started = agents.UserStateChangedEvent(old_state="listening", new_state="speaking")
@@ -229,6 +245,8 @@ def test_telemetry_logs_vad_asr_llm_tts_and_e2e(caplog: pytest.LogCaptureFixture
     assert "[VAD] 用户语音开始" in joined_logs
     assert "[VAD] 用户语音结束" in joined_logs
     assert "[ASR] 识别最终文本" in joined_logs
+    assert "请问明天能送货吗" not in joined_logs
+    assert "明天上午为您安排派送" not in joined_logs
     assert "[LLM] 首字耗时 (TTFT)" in joined_logs
     assert "[TTS] 首帧耗时 (TTFB)" in joined_logs
     assert "[E2E] 端到端总响应耗时 (pipeline)" in joined_logs
@@ -252,7 +270,8 @@ def test_load_environment_bridges_livekit_ws_url(
 
 
 @pytest.mark.asyncio
-async def test_entrypoint_parses_metadata_starts_session_and_greets() -> None:
+async def test_entrypoint_parses_metadata_starts_session_and_greets(caplog) -> None:
+    caplog.set_level(logging.INFO)
     fake_session = MagicMock()
     fake_session.start = AsyncMock()
     fake_session.say = MagicMock()
@@ -290,3 +309,6 @@ async def test_entrypoint_parses_metadata_starts_session_and_greets() -> None:
     assert started_agent.instructions == "测试外呼提示词"
     fake_ctx.wait_for_participant.assert_awaited_once()
     fake_session.say.assert_called_once_with("您好，请问是王先生吗？", allow_interruptions=True)
+    assert "测试外呼提示词" not in caplog.text and "王先生" not in caplog.text
+    assert "system_prompt_chars=" in caplog.text and "[Greeting]" in caplog.text
+    assert "[ScheduleSummary]" not in caplog.text

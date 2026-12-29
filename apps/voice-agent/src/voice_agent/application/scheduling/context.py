@@ -1,7 +1,9 @@
 """从固定的轮次快照选取输入。关联 ID、轮号、版本和调用来源留在应用内。"""
 
-from collections.abc import Mapping
+from collections.abc import Hashable, Mapping
+from dataclasses import dataclass, field
 
+from voice_agent.domain.conversation.intent_cache import IntentContext, intent_context
 from voice_agent.domain.conversation.memory import (
     Analysis, CommunicationState, Intent, Message, Snapshot,
 )
@@ -78,6 +80,50 @@ def model_input(
     if dependencies:
         data["dependencies"] = {key: analysis_data(value) for key, value in dependencies.items()}
     return data
+
+
+@dataclass(frozen=True, slots=True)
+class CacheKey:
+    agent: str
+    fields: tuple[tuple[str, Hashable], ...] = field(repr=False)
+    intent: IntentContext | None = field(default=None, repr=False)
+
+
+def cache_key(
+    name: str, fields: tuple[str, ...], snapshot: Snapshot, dependencies: Mapping[str, Analysis],
+) -> CacheKey:
+    """意图始终保护相关业务背景。消息 ID、轮号和模型用量不参与匹配。"""
+    intent = None
+    if name == "intent":
+        intent = intent_context(snapshot, _recent(snapshot.history, 1), strict="history" in fields)
+
+    def value(key: str) -> Hashable:
+        if key == "utterance":
+            if intent:
+                return intent.utterance
+            return snapshot.current.text if snapshot.current is not None else None
+        if key == "last_assistant_message":
+            if intent and intent.pending_action:
+                return ("clarify_operation", intent.pending_action)
+            if intent and intent.history and intent.history[-1][0] == "assistant":
+                return intent.history[-1][1]
+            return next((m.text for m in reversed(snapshot.history) if m.role == "assistant"), None)
+        if key == "history":
+            # 用模型实际收到的历史构造键。补提引用只在这组原话中有意义。
+            data = model_input(name, snapshot, {})
+            messages = tuple(
+                (item["role"], item["text"], item.get("source_ref")) for item in data["history"]
+            )
+            return messages, data.get("source_ref"), data.get("history_incomplete", False)
+        if key == "known_needs":
+            return tuple(sorted(snapshot.needs.items()))
+        if key == "previous_signals":
+            return snapshot.signals
+        if key == "dependencies":
+            return tuple(dependencies.items())
+        raise ValueError(f"agents.{name}.cache.key_fields: unsupported field {key}")
+
+    return CacheKey(name, tuple((key, value(key)) for key in fields), intent)
 
 
 def main_state(snapshot: Snapshot, visible: set[str]) -> dict:

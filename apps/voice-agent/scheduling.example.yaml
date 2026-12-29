@@ -3,12 +3,34 @@ enabled: true
 models:
   light: {provider: dashscope, model: qwen-flash}
 
+timeout:
+  wait_timeout_ms: 500  # 整批共享，范围 300–500 ms
+  execution_timeout_ms: 3000  # 可在单个角色下用同名字段覆盖
+concurrency:
+  max_concurrent_tasks: 10
+fallback:
+  backup_prompt: |-
+    根据客户当前发言和已确认的上下文继续对话。
+    信息不足时主动澄清，不得编造事实。
+    不向客户透露内部分析或超时情况。
+cache:
+  max_entries: 100
+
 agents:
   intent:
     model: light
     inference: {temperature: 0.0, max_output_tokens: 64}
     result_scope: turn
     on_demand: true
+    required: true
+    execution_policy: parallel
+    max_concurrency: 2
+    backup_prompt: 客户的业务意图尚未确认。优先澄清客户的真实意愿，不自行推断最终决定。
+    cache:
+      enabled: true
+      # 自动校验业务背景和已确认需求。追加 history 可禁用意图标准化，严格匹配可见历史。
+      key_fields: [utterance, last_assistant_message]
+      ttl_seconds: 0  # 仅在本通电话内有效，0 表示不按时间过期
     # 设为 true 将每轮提前分析，未选中也会产生模型费用。
     prefetch: false
 
@@ -16,6 +38,9 @@ agents:
     model: light
     inference: {temperature: 0.1, max_output_tokens: 256}
     result_scope: call
+    required: false
+    execution_policy: latest
+    cache: {enabled: false}
     triggers:
       - event: user_turn
 
@@ -23,6 +48,10 @@ agents:
     model: light
     inference: {temperature: 0.1, max_output_tokens: 80}
     result_scope: call
+    required: false
+    execution_policy: latest
+    backup_prompt: 使用中性、礼貌、简洁的表达方式，优先遵循客户明确提出的沟通要求。
+    cache: {enabled: false}
     triggers:
       - event: round
         every_turns: 3

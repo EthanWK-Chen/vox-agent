@@ -22,7 +22,12 @@ class CallEvent:
 @dataclass(frozen=True, slots=True)
 class RuntimeEvent:
     call_id: str
-    kind: Literal["speech_interrupted", "agent_started", "agent_completed", "agent_failed"]
+    kind: Literal[
+        "speech_interrupted", "agent_started", "agent_completed", "agent_failed",
+        "agent_rejected", "agent_cancelled", "agent_execution_timeout",
+        "agent_timeout", "agent_fallback",
+        "cache_hit", "cache_miss", "cache_evicted", "cache_bypassed",
+    ]
     timestamp: float
     turn: int
     task_id: str
@@ -31,6 +36,11 @@ class RuntimeEvent:
     input_tokens: int | None = None
     output_tokens: int | None = None
     error: str | None = None
+    reason: str | None = None
+    limit_ms: int | None = None
+    lookup_us: int | None = None
+    batch_id: str | None = None
+    required: bool | None = None
 
 
 Observer = Callable[[RuntimeEvent], Awaitable[None]]

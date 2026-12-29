@@ -91,3 +91,53 @@ def test_limit_keeps_latest_pending_and_marks_incomplete_history():
     assert fifth.incomplete
     assert [item.turn for item in fifth.pending] == [3, 4]
     assert fifth.history == (question,)
+
+
+def test_failed_backlog_is_bounded_and_recovers_without_restoring_revoked_fields():
+    memory = CallMemory()
+    for number in range(1, 201):
+        snapshot = turn(memory, number, "旧预算" if number < 200 else "撤销预算")
+        memory.settle(snapshot, committed=False)
+    backlog = memory.snapshot(201, Message("check", "user", "核对"), pending_limit=1000)
+    assert backlog.incomplete
+    assert [item.turn for item in backlog.pending] == list(range(169, 201))
+    # 201 轮认领当前原话时也占一个名额，淘汰最早的 169 轮。
+    for number, size in enumerate((8, 8, 8, 7), start=201):
+        snapshot = turn(memory, number, "确认")
+        assert snapshot.incomplete and len(snapshot.pending) == size
+        change = Change("预算", None, "h8") if number == 201 else Change("预算", "100元", "h1")
+        memory.commit(snapshot, Needs((change,)))
+    recovered = turn(memory, 205, "确认")
+    assert not recovered.pending and not recovered.incomplete and not recovered.needs
+
+
+def test_overflow_releases_evicted_claims_and_keeps_inflight_snapshot_immutable():
+    memory = CallMemory()
+    first = turn(memory, 1, "要千兆")
+    for number in range(2, 101):
+        turn(memory, number, "确认")
+    assert len(memory._claimed) == len(memory._pending) == memory.MAX_PENDING
+    assert first.sources["current"].message.text == "要千兆"
+    memory.settle(first, committed=False)
+    latest = memory.snapshot(101, Message("last", "user", "继续"))
+    assert latest.incomplete and set(latest.sources) == {"current"}
+    assert [item.turn for item in latest.pending] == list(range(93, 101))
+
+
+def test_delayed_claim_only_recovers_pending_sources_and_old_settlement_cannot_release_them():
+    memory = CallMemory()
+    first = turn(memory, 1, "要千兆")
+    second = turn(memory, 2, "预算100元")
+    base = memory.snapshot(3, Message("m3", "user", "预算150元"))
+    memory.settle(first, committed=False)
+    memory.commit(second, Needs((Change("预算", "100元"),)))
+    claimed = memory.claim(base, recover=True)
+    assert set(base.sources) == {"current"}
+    assert not claimed.needs and claimed.version == base.version
+    assert [e.turn for e in claimed.sources.values()] == [1, 3]
+    memory.settle(first, committed=False)
+    fourth = memory.snapshot(4, Message("m4", "user", "好"))
+    assert set(fourth.sources) == {"current"}
+    memory.commit(claimed, Needs((Change("带宽", "千兆", "h1"), Change("预算", "150元", "current"))))
+    final = memory.snapshot(5, Message("m5", "user", "好"))
+    assert not final.pending and final.needs == {"预算": "150元", "带宽": "千兆"}

@@ -1,7 +1,6 @@
 """通话内只读输入与按客户发言先后合并的状态。"""
 
-from dataclasses import dataclass
-from itertools import islice
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Literal, Mapping
 
@@ -79,6 +78,8 @@ Analysis = Intent | Needs | CommunicationState
 class CallMemory:
     """仅由单个通话的事件循环更新，不持有整份会话历史。"""
 
+    MAX_PENDING = 32
+
     def __init__(self) -> None:
         self._version = 0
         self._fields: dict[str, tuple[int, str | None]] = {}
@@ -86,6 +87,7 @@ class CallMemory:
         self._signals_turn = -1
         self._pending: dict[str, Evidence] = {}
         self._claimed: dict[str, int] = {}
+        self._truncated = False
 
     def snapshot(
         self,
@@ -103,8 +105,10 @@ class CallMemory:
         incomplete = False
         if current is not None:
             # 在途原话可供参考。只有失败或打断后释放的原话可由新任务补提。
-            pending = tuple(islice(reversed(self._pending.values()), pending_limit))[::-1]
-            incomplete = len(pending) < len(self._pending)
+            # 按需任务可能晚于下一轮才认领，以原话轮次而非插入顺序选取。
+            recent = sorted(self._pending.values(), key=lambda item: item.turn, reverse=True)
+            pending = tuple(reversed(recent[:pending_limit]))
+            incomplete = self._truncated or len(pending) < len(self._pending)
             for item in pending:
                 if item.message.id not in self._claimed:
                     sources[f"h{len(sources) + 1}"] = item
@@ -115,12 +119,27 @@ class CallMemory:
             pending, MappingProxyType(sources), incomplete,
         )
 
-    def claim(self, snapshot: Snapshot) -> None:
-        """登记本次需求分析实际负责的发言，其他待核对发言不受影响。"""
+    def claim(self, snapshot: Snapshot, *, recover: bool = False) -> Snapshot:
+        """按需任务可能在快照生成后才接手旧任务。只补入快照内刚释放的来源。"""
+        if recover and snapshot.current is not None:
+            sources = {}
+            for item in snapshot.pending:
+                key = item.message.id
+                if key in self._pending and key not in self._claimed:
+                    sources[f"h{len(sources) + 1}"] = item
+            sources["current"] = snapshot.sources["current"]
+            if sources != snapshot.sources:
+                snapshot = replace(snapshot, sources=MappingProxyType(sources))
         for item in snapshot.sources.values():
             key = item.message.id
             self._pending.setdefault(key, item)
             self._claimed[key] = snapshot.turn
+        while len(self._pending) > self.MAX_PENDING:
+            oldest = min(self._pending, key=lambda key: self._pending[key].turn)
+            del self._pending[oldest]
+            self._claimed.pop(oldest, None)
+            self._truncated = True
+        return snapshot
 
     def settle(self, snapshot: Snapshot, *, committed: bool) -> None:
         for item in snapshot.sources.values():
@@ -129,6 +148,8 @@ class CallMemory:
                 del self._claimed[key]
                 if committed:
                     del self._pending[key]
+        if committed and not self._pending:
+            self._truncated = False
 
     def commit(self, snapshot: Snapshot, result: Analysis) -> None:
         """校验整批来源再合并，撤销记录也保存轮次。"""

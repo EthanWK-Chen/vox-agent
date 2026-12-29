@@ -1,12 +1,15 @@
 """Worker 在本地加载固定计划，关闭和启动异常不会遗留等待与 HTTP 客户端。"""
 
 import asyncio
+import json
+import logging
 from pathlib import Path
 import pickle
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import yaml
 from livekit.agents import llm
 from livekit.plugins import aliyun
 
@@ -82,7 +85,14 @@ async def test_dashscope_allows_a_batch_only_for_multiple_automatic_tools(empty_
 def test_prewarm_transfers_fixed_plan_without_keys(monkeypatch, tmp_path):
     local = tmp_path / "config.yaml"
     example = Path(__file__).resolve().parents[2] / "scheduling.example.yaml"
-    local.write_bytes(example.read_bytes())
+    data = yaml.safe_load(example.read_text(encoding="utf-8"))
+    data["timeout"].update(wait_timeout_ms=325, execution_timeout_ms=4100)
+    data["concurrency"]["max_concurrent_tasks"] = 5
+    data["cache"]["max_entries"] = 12
+    data["fallback"]["backup_prompt"] = "预热测试提示"
+    data["agents"]["needs"]["execution_timeout_ms"] = 15000
+    local.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    expected = load_schedule(str(local)).plan
     monkeypatch.setenv("VOICE_AGENT_SCHEDULE_PATH", str(local))
     monkeypatch.setenv("DASHSCOPE_API_KEY", "private-test-key")
     monkeypatch.setattr(worker, "load_vad", lambda: None)
@@ -93,6 +103,11 @@ def test_prewarm_transfers_fixed_plan_without_keys(monkeypatch, tmp_path):
     proc = SimpleNamespace(userdata={})
     pickle.loads(packed)(proc)
     plan, endpoints = proc.userdata["schedule"]
+    assert plan == expected
+    assert plan.policy.wait_timeout_ms == 325
+    assert plan.policy.backup_prompt == "预热测试提示"
+    assert plan.execution_timeout_ms("needs") == 15000
+    assert plan.rules["intent"].cache.key_fields == ("utterance", "last_assistant_message")
     assert plan.tools == ("intent", "communication_state")
     assert endpoints["needs"].max_output_tokens == 256
     assert worker.build_worker_options().prewarm_fnc is worker.prewarm
@@ -122,8 +137,14 @@ async def test_preemptive_generation_switch_only_applies_when_enabled(monkeypatc
     await session.aclose()
 
 
-@pytest.mark.parametrize("scenario", ["ready", "waiting", "failed", "console", "early_close"])
-async def test_worker_lifecycle_shares_one_cleanup(monkeypatch, scenario):
+@pytest.mark.parametrize("scenario", [
+    "ready", "waiting", "failed", "console", "early_close", "summary_error", "blocked_io",
+])
+async def test_worker_lifecycle_shares_one_cleanup(monkeypatch, scenario, caplog):
+    caplog.set_level(logging.INFO)
+    if scenario == "summary_error":
+        broken = MagicMock(side_effect=RuntimeError("私有异常正文"))
+        monkeypatch.setattr(worker, "log_schedule_summary", broken)
     waiting = asyncio.Event()
 
     async def participant():
@@ -154,14 +175,33 @@ async def test_worker_lifecycle_shares_one_cleanup(monkeypatch, scenario):
     session.start = AsyncMock(side_effect=start)
     http = MagicMock()
     http.close = AsyncMock()
+    blocked = asyncio.Event()
+    disconnected = asyncio.Event()
+    exited = asyncio.Event()
+    if scenario == "blocked_io":
+        async def analyze(*_):
+            blocked.set()
+            while not disconnected.is_set():
+                try:
+                    await disconnected.wait()
+                except asyncio.CancelledError:
+                    continue
+            exited.set()
+            raise ConnectionError("已断开")
+
+        http.close.side_effect = disconnected.set
+        monkeypatch.setattr(worker, "ModelAnalyzer", lambda *_: analyze)
     monkeypatch.setattr(worker.aiohttp, "ClientSession", lambda: http)
     create = MagicMock(return_value=session)
     monkeypatch.setattr(worker, "create_agent_session", create)
     events = []
 
+    schedulers = []
+
     class RecordingScheduler(worker.CallScheduler):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs, listeners={"capture": events.append})
+            schedulers.append(self)
 
     monkeypatch.setattr(worker, "CallScheduler", RecordingScheduler)
     async with asyncio.timeout(2):
@@ -176,15 +216,43 @@ async def test_worker_lifecycle_shares_one_cleanup(monkeypatch, scenario):
             await startup
         assert create.call_args.kwargs["scheduling"]
         shutdown = ctx.add_shutdown_callback.call_args.args[0]
-        callbacks["close"](None)
-        await asyncio.gather(shutdown(), shutdown())
+        try:
+            if scenario == "blocked_io":
+                scheduler, = schedulers
+                scheduler.begin("first", "合成样本")
+                await blocked.wait()
+                scheduler.finish("first", interrupted=True)
+                await asyncio.sleep(0)
+            callbacks["close"](None)
+            await asyncio.gather(shutdown(), shutdown())
+            if scenario == "blocked_io":
+                await exited.wait()
+                assert "cleanup_timeout" in caplog.text
+                assert scheduler.cache_size == 0
+        finally:
+            disconnected.set()
     http.close.assert_awaited_once()
     session.off.assert_called_once_with("close", callbacks["close"])
+    prefix = "[ScheduleSummary] "
+    if scenario == "summary_error":
+        broken.assert_called_once()
+        assert "summary_error=RuntimeError" in caplog.text
+        assert "私有异常正文" not in caplog.text
+    else:
+        line, = [line for line in caplog.messages if line.startswith(prefix)]
+        summary = json.loads(line.removeprefix(prefix))
+        assert summary["call_id"] == "job"
+        assert summary["turns"] == summary["executions"] == int(scenario == "blocked_io")
+        if scenario == "blocked_io":
+            assert summary["cancelled"] == 1 and summary["failed"] == 0
+        assert summary["cache_hit_rate"] is None
+        assert "测试" not in line and "您好" not in line
     if scenario in ("waiting", "failed", "early_close"):
         assert not events
         session.say.assert_not_called()
     else:
-        assert [event.kind.value for event in events] == ["connected", "hangup"]
+        middle = ["user_turn"] if scenario == "blocked_io" else []
+        assert [event.kind.value for event in events] == ["connected", *middle, "hangup"]
         session.say.assert_called_once()
     if scenario == "console":
         ctx.wait_for_participant.assert_not_awaited()

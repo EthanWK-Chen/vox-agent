@@ -234,7 +234,7 @@ async def test_early_final_and_late_tail_schedule_one_complete_turn(monkeypatch)
         await scheduler.close()
 
 
-@pytest.mark.parametrize("mode", ["direct", "tools", "interrupt"])
+@pytest.mark.parametrize("mode", ["direct", "tools", "interrupt", "guarded"])
 async def test_scheduled_voice_turn_preserves_playback_and_private_tool_history(monkeypatch, mode):
     calls, requests, handles, events = [], [], [], []
     background, tool_started = asyncio.Event(), asyncio.Event()
@@ -267,7 +267,10 @@ async def test_scheduled_voice_turn_preserves_playback_and_private_tool_history(
         first = len(requests) == 1
 
         async def stream():
-            if first and mode != "direct":
+            if first and mode == "guarded":
+                for fragment in ("请提供您的宽带账", "号和新地址，以便查询是否可迁移。"):
+                    yield llm.ChatChunk(id="answer", delta=llm.ChoiceDelta(content=fragment))
+            elif first and mode != "direct":
                 yield llm.ChatChunk(id="request", delta=llm.ChoiceDelta(
                     content="内部说明", tool_calls=[
                         llm.FunctionToolCall(call_id=f"c{i}", name=name, arguments="{}")
@@ -293,7 +296,7 @@ async def test_scheduled_voice_turn_preserves_playback_and_private_tool_history(
     agent.transcripts = asyncio.Queue()
     try:
         await session.start(agent=agent)
-        agent.transcripts.put_nowait("预算改为150元")
+        agent.transcripts.put_nowait("预算改为150元，能查一下吗？" if mode == "guarded" else "预算改为150元")
         if mode == "interrupt":
             await asyncio.wait_for(tool_started.wait(), 2)
             handles[0].interrupt()
@@ -301,7 +304,10 @@ async def test_scheduled_voice_turn_preserves_playback_and_private_tool_history(
             assert not engine.segments
         else:
             await asyncio.wait_for(output.flushed.wait(), 2)
-            assert engine.segments == ["收到。"]
+            if mode == "guarded":
+                assert "".join(engine.segments) == "我无法代查业务，您可以通过官方渠道核实。"
+            else:
+                assert engine.segments == ["收到。"]
             assert not background.is_set()
             output.finish()
         await asyncio.wait_for(handles[0].wait_for_playout(), 2)
@@ -325,6 +331,9 @@ async def test_scheduled_voice_turn_preserves_playback_and_private_tool_history(
         assert [e.turn for e in events if e.kind == "user_turn"] == [1, 2]
         assert calls.count(("needs", 1)) == calls.count(("needs", 2)) == 1
         for history in (session.history, requests[-1][0]):
+            if mode == "guarded":
+                spoken = "".join(item.text_content or "" for item in history.messages() if item.role == "assistant")
+                assert "官方渠道" in spoken and "宽带账号" not in spoken
             assert not any(isinstance(item, (llm.FunctionCall, llm.FunctionCallOutput))
                            for item in history.items)
             for item in history.messages():
@@ -340,35 +349,47 @@ async def test_scheduled_voice_turn_preserves_playback_and_private_tool_history(
         await session.aclose()
 
 
-async def test_scheduled_vad_cancel_stays_within_budget(monkeypatch, record_property):
+@pytest.mark.parametrize("fallback", [False, True], ids=["direct", "fallback"])
+async def test_scheduled_vad_cancel_stays_within_budget(monkeypatch, record_property, fallback):
     detector = _TestVAD()
     engine = _TestTTS(hold_synthesis=True)
     output = _TestAudioOutput()
     model = providers.build_llm("dashscope", {"DASHSCOPE_API_KEY": "test"})
     analysis_cancelled = asyncio.Event()
     llm_closed_at = None
+    plan = load_schedule("scheduling.example.yaml").plan
+    requests = []
 
     async def analyze(name, snapshot, dependencies):
         try:
             await asyncio.Future()
         finally:
-            analysis_cancelled.set()
+            if name == "needs":
+                analysis_cancelled.set()
 
     @asynccontextmanager
     async def chat(**kwargs):
         nonlocal llm_closed_at
+        requests.append(kwargs["chat_ctx"].messages()[0].text_content)
+        selecting = fallback and bool(kwargs["tools"])
 
         async def stream():
+            if selecting:
+                yield llm.ChatChunk(id="choice", delta=llm.ChoiceDelta(tool_calls=[
+                    llm.FunctionToolCall(name="intent", call_id="intent-1", arguments="{}"),
+                ]))
+                return
             yield llm.ChatChunk(id="stream", delta=llm.ChoiceDelta(content="开头，尚未完成的尾段"))
             await asyncio.Future()
 
         try:
             yield stream()
         finally:
-            llm_closed_at = time.perf_counter()
+            if not selecting:
+                llm_closed_at = time.perf_counter()
 
     monkeypatch.setattr(model, "chat", chat)
-    scheduler = CallScheduler("call", load_schedule("scheduling.example.yaml").plan, analyze)
+    scheduler = CallScheduler("call", plan, analyze)
     session = agents.AgentSession(
         stt=providers.build_stt("dashscope", {"DASHSCOPE_API_KEY": "test"}),
         tts=engine, llm=model, vad=detector, aec_warmup_duration=None,
@@ -390,6 +411,8 @@ async def test_scheduled_vad_cancel_stays_within_budget(monkeypatch, record_prop
         await asyncio.wait_for(output.received.wait(), 2)
         handle = session.current_speech
         assert engine.segments == ["开头，"]
+        assert len(requests) == (2 if fallback else 1)
+        assert (plan.policy.backup_prompt in requests[-1]) == fallback
         assert not analysis_cancelled.is_set() and llm_closed_at is None
         detected = time.perf_counter()
         detector.active_stream.speech_detected(0.224)

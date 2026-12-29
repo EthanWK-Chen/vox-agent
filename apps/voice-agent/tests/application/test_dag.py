@@ -104,7 +104,8 @@ async def test_identical_text_in_different_turns_does_not_reuse_predecessor_data
     assert await later.wait("c") == Intent(("2",), False)
 
 
-async def test_known_failure_skips_child_even_while_another_parent_is_running():
+@pytest.mark.parametrize("independent", [True, False])
+async def test_known_failure_skips_child_and_only_releases_unused_parent(independent):
     release = asyncio.Event()
 
     async def analyze(name, snapshot, dependencies):
@@ -115,10 +116,15 @@ async def test_known_failure_skips_child_even_while_another_parent_is_running():
         return Result(Intent((name,), False))
 
     run = build_run(analyze)
+    if independent:
+        run.submit("a")
     run.submit("d")
     try:
         assert await asyncio.wait_for(run.wait("d"), 0.2) is None
-        assert not run.submit("a").done()
+        if independent:
+            assert not run.submit("a").done()
+        else:
+            assert run.execution("a").reason == "unused"
     finally:
         release.set()
         await run.join()

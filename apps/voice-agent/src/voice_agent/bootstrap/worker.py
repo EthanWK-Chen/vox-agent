@@ -17,7 +17,7 @@ from voice_agent.bootstrap.providers import analysis_endpoints, load_vad
 from voice_agent.bootstrap.scheduling import ModelConfig, load_schedule
 from voice_agent.bootstrap.settings import DEFAULT_LIVEKIT_WS_URL
 from voice_agent.bootstrap.synthesis import synthesize, wrap_output
-from voice_agent.domain.scheduling.plan import Plan, Rule
+from voice_agent.domain.scheduling.plan import Plan, Rule, SchedulePolicy
 from voice_agent.infrastructure.analysis import ModelAnalyzer
 from voice_agent.infrastructure.livekit.session import LiveKitSession
 from voice_agent.infrastructure.observability.telemetry import (
@@ -25,6 +25,7 @@ from voice_agent.infrastructure.observability.telemetry import (
     log_metadata_parsed,
     log_room_joined,
     log_runtime_event,
+    log_schedule_summary,
 )
 from voice_agent.interfaces.livekit.entrypoint import join_room
 from voice_agent.interfaces.livekit.speech_agent import SpeechAgent
@@ -34,11 +35,12 @@ logger = logging.getLogger(__name__)
 
 def prewarm(
     proc: agents.JobProcess, *, rules: tuple[Rule, ...] = (),
+    policy: SchedulePolicy = SchedulePolicy(),
     models: dict[str, ModelConfig] | None = None,
 ) -> None:
     """在 Worker 进程中预加载本地 CPU 版 Silero VAD，缩短入房耗时。"""
     if models is not None:
-        plan = Plan({rule.name: rule for rule in rules})
+        plan = Plan({rule.name: rule for rule in rules}, policy)
         proc.userdata["schedule"] = plan, analysis_endpoints(models)
     proc.userdata["vad"] = load_vad()
     logger.info("[Prewarm] Silero VAD 模型预热完成")
@@ -89,6 +91,11 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         finally:
             await http.close()
             session.off("close", on_close)
+            if scheduler.summary is not None:
+                try:
+                    await asyncio.to_thread(log_schedule_summary, scheduler.summary)
+                except Exception as exc:
+                    logger.warning("[Schedule] summary_error=%s", type(exc).__name__)
 
     def on_close(*_) -> None:
         nonlocal closing
@@ -128,7 +135,10 @@ def build_worker_options() -> agents.WorkerOptions:
     if schedule is not None:
         analysis_endpoints(schedule.models)  # 接收任务前检查所有启用角色所需的密钥。
         # Windows 子进程只接收可序列化的规则与模型描述，不传递客户端或密钥。
-        setup = partial(prewarm, rules=tuple(schedule.plan.rules.values()), models=dict(schedule.models))
+        setup = partial(
+            prewarm, rules=tuple(schedule.plan.rules.values()),
+            policy=schedule.plan.policy, models=dict(schedule.models),
+        )
     return agents.WorkerOptions(
         entrypoint_fnc=entrypoint,
         prewarm_fnc=setup,
