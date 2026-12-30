@@ -11,14 +11,17 @@ from livekit.agents import vad
 
 from voice_agent.application.scheduling.call import CallScheduler
 from voice_agent.application.scheduling.events import RuntimeEvents
+from voice_agent.application.scheduling.orders import OrderQueries
 from voice_agent.application.session.start_session import start_session
 from voice_agent.bootstrap.pipeline import create_agent_session
 from voice_agent.bootstrap.providers import analysis_endpoints, load_vad
 from voice_agent.bootstrap.scheduling import ModelConfig, load_schedule
 from voice_agent.bootstrap.settings import DEFAULT_LIVEKIT_WS_URL
 from voice_agent.bootstrap.synthesis import synthesize, wrap_output
+from voice_agent.domain.conversation.order import PROMPTS
 from voice_agent.domain.scheduling.plan import Plan, Rule, SchedulePolicy
 from voice_agent.infrastructure.analysis import ModelAnalyzer
+from voice_agent.infrastructure.demo_orders import demo_order_lookup
 from voice_agent.infrastructure.livekit.session import LiveKitSession
 from voice_agent.infrastructure.observability.telemetry import (
     attach_session_telemetry,
@@ -33,15 +36,33 @@ from voice_agent.interfaces.livekit.speech_agent import SpeechAgent
 logger = logging.getLogger(__name__)
 
 
+def _demo_prompts() -> tuple[str, ...]:
+    enabled = os.environ.get("VOICE_AGENT_DEMO_ORDER_LOOKUP", "false").strip().lower()
+    if enabled not in {"true", "false"}:
+        raise ValueError("VOICE_AGENT_DEMO_ORDER_LOOKUP must be true or false")
+    if enabled == "false":
+        return ()
+    raw = os.environ.get("VOICE_AGENT_DEMO_ORDER_PROMPTS")
+    if raw is None:
+        return PROMPTS
+    prompts = tuple(dict.fromkeys(part.strip() for part in raw.split("|")))
+    if any(not part or len(part) > 32 or not any(c.isalpha() for c in part) for part in prompts):
+        raise ValueError("VOICE_AGENT_DEMO_ORDER_PROMPTS expects short phrases of up to 32 characters")
+    return prompts
+
+
 def prewarm(
     proc: agents.JobProcess, *, rules: tuple[Rule, ...] = (),
     policy: SchedulePolicy = SchedulePolicy(),
     models: dict[str, ModelConfig] | None = None,
+    order_prompts: tuple[str, ...] = (),
 ) -> None:
     """在 Worker 进程中预加载本地 CPU 版 Silero VAD，缩短入房耗时。"""
     if models is not None:
         plan = Plan({rule.name: rule for rule in rules}, policy)
         proc.userdata["schedule"] = plan, analysis_endpoints(models)
+    if order_prompts:
+        proc.userdata["order_prompts"] = order_prompts
     proc.userdata["vad"] = load_vad()
     logger.info("[Prewarm] Silero VAD 模型预热完成")
 
@@ -81,7 +102,11 @@ async def entrypoint(ctx: agents.JobContext) -> None:
     plan, endpoints = schedule
     http = aiohttp.ClientSession()
     events = RuntimeEvents(ctx.job.id, (log_runtime_event,))
-    scheduler = CallScheduler(ctx.job.id, plan, ModelAnalyzer(http, endpoints), events=events)
+    prompts = ctx.proc.userdata.get("order_prompts")
+    scheduler = CallScheduler(
+        ctx.job.id, plan, ModelAnalyzer(http, endpoints), events=events,
+        orders=OrderQueries(demo_order_lookup, prompts=prompts) if prompts else None,
+    )
     closing: asyncio.Task | None = None
 
     async def release(stopped: asyncio.Task) -> None:
@@ -131,14 +156,18 @@ def build_worker_options() -> agents.WorkerOptions:
         or DEFAULT_LIVEKIT_WS_URL
     )
     schedule = load_schedule(os.environ.get("VOICE_AGENT_SCHEDULE_PATH"))
+    prompts = _demo_prompts()
     setup = prewarm
-    if schedule is not None:
-        analysis_endpoints(schedule.models)  # 接收任务前检查所有启用角色所需的密钥。
+    if schedule is not None or prompts:
+        plan = schedule.plan if schedule else Plan({})
+        models = dict(schedule.models) if schedule else {}
+        analysis_endpoints(models)  # 接收任务前检查所有启用角色所需的密钥。
         # Windows 子进程只接收可序列化的规则与模型描述，不传递客户端或密钥。
         setup = partial(
-            prewarm, rules=tuple(schedule.plan.rules.values()),
-            policy=schedule.plan.policy, models=dict(schedule.models),
+            prewarm, rules=tuple(plan.rules.values()),
+            policy=plan.policy, models=models, order_prompts=prompts,
         )
+    logger.info("[OrderDemo] enabled=%s", "true" if prompts else "false")
     return agents.WorkerOptions(
         entrypoint_fnc=entrypoint,
         prewarm_fnc=setup,

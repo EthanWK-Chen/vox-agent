@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 import time
@@ -10,14 +12,19 @@ import time
 from livekit import agents, rtc
 from livekit.agents import llm, stt, tts, vad
 from livekit.agents.voice import io
+from livekit.plugins.aliyun.utils import to_chat_ctx
 import pytest
 
 from voice_agent.bootstrap import pipeline, providers
 from voice_agent.application.ports.analysis import Result
+from voice_agent.application.ports.orders import ORDER_AUDIO
 from voice_agent.application.scheduling.call import CallScheduler
+from voice_agent.application.scheduling.orders import OrderQueries
 from voice_agent.bootstrap.scheduling import load_schedule
 from voice_agent.bootstrap.synthesis import synthesize, wrap_output
 from voice_agent.domain.conversation.memory import Change, CommunicationState, Intent, Needs
+from voice_agent.domain.conversation.order import PROMPTS, OrderStatus, order_answer
+from voice_agent.domain.scheduling.plan import Plan
 from voice_agent.domain.speech.playback import SynthesisSegment
 from voice_agent.infrastructure.livekit.audio_output import PLAYBACK_SEGMENT, PlaybackAudioOutput
 from voice_agent.interfaces.livekit.speech_agent import SpeechAgent
@@ -174,6 +181,227 @@ class _ScheduledTestAgent(SpeechAgent):
                 alternatives=[stt.SpeechData(language="zh", text=text)],
             )
             yield stt.SpeechEvent(type=stt.SpeechEventType.END_OF_SPEECH)
+
+
+class _Transcript(io.TextOutput):
+    def __init__(self):
+        super().__init__(label="test", next_in_chain=None)
+        self.text = ""
+
+    async def capture_text(self, text):
+        self.text += text
+
+    def flush(self):
+        pass
+
+
+@pytest.mark.parametrize("phase", [
+    "fast", "slow", "prompt_error", "before", "during", "gap", "answer", "early_result", "prep",
+    "completed_prep", "recall_gap", "recall_during", "recall_answer", "recall_before", "recall_silent",
+])
+async def test_order_same_speech_and_interruption(monkeypatch, phase, caplog, record_property):
+    recall = phase.startswith("recall_")
+    silent_stop = phase == "recall_silent"
+    phase = phase.removeprefix("recall_")
+    if silent_stop:
+        phase = "gap"
+    caplog.set_level(logging.INFO, logger="voice_agent")
+    detector, output = _TestVAD(), _TestAudioOutput()
+    engine = _TestTTS(word_timings={
+        "好的，": [io.TimedString(text="好", end_time=0.009)],
+        "这笔演示订单已发货。": [io.TimedString(text="这笔", end_time=0.009)],
+    })
+    model = providers.build_llm("dashscope", {"DASHSCOPE_API_KEY": "test"})
+    started, release, stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    handles, requests, submissions = [], [], []
+    prompt = PROMPTS[1] if silent_stop or (recall and phase == "answer") else PROMPTS[0]
+    answer = order_answer(OrderStatus.SHIPPED)
+
+    async def lookup(key):
+        submissions.append(time.perf_counter())
+        started.set()
+        try:
+            if phase != "fast":
+                await release.wait()
+            return OrderStatus.SHIPPED
+        finally:
+            stopped.set()
+
+    @asynccontextmanager
+    async def chat(*, chat_ctx, tools, **kwargs):
+        requests.append(chat_ctx.copy())
+
+        async def stream():
+            if len(requests) == 1:
+                assert [t["function"]["name"] for t in llm.ToolContext(tools).parse_function_tools(
+                    "openai"
+                )] == ["lookup_order"]
+                yield llm.ChatChunk(id="order", delta=llm.ChoiceDelta(
+                    content="内部工具说明", tool_calls=[
+                        llm.FunctionToolCall(call_id=str(i), name="lookup_order",
+                                             arguments='{"order_id":"1001"}') for i in range(2)
+                    ],
+                ))
+            else:
+                yield llm.ChatChunk(id="next", delta=llm.ChoiceDelta(content="好的。"))
+        yield stream()
+
+    preparing = asyncio.Event()
+
+    async def synthesis(session, text):
+        if not preparing.is_set():
+            preparing.set()
+            if phase == "prompt_error":
+                release.set()
+                raise RuntimeError("private prompt error")
+            if phase == "early_result":
+                release.set()
+                await stopped.wait()
+            if phase in {"prep", "completed_prep"}:
+                await asyncio.Future()
+        async for frame in synthesize(session, text):
+            yield frame
+
+    monkeypatch.setattr(model, "chat", chat)
+    orders = OrderQueries(lookup, prompts=(prompt,))
+    scheduler = CallScheduler("test", Plan({}), None, orders=orders)
+    session = agents.AgentSession(
+        stt=providers.build_stt("dashscope", {"DASHSCOPE_API_KEY": "test"}),
+        tts=engine, llm=model, vad=detector, aec_warmup_duration=None,
+        tts_text_transforms=["filter_emoji"],
+        turn_handling={
+            "turn_detection": "stt", "preemptive_generation": {"enabled": False},
+            "endpointing": {"min_delay": 0.0, "max_delay": 0.01},
+            "interruption": {"enabled": True, "mode": "vad", "min_duration": 0.2,
+                             "min_words": 0, "resume_false_interruption": False},
+        },
+    )
+    session.output.audio = output
+    transcript = _Transcript()
+    session.output.transcription = transcript
+    session.on("speech_created", lambda event: handles.append(event.speech_handle))
+    agent = _ScheduledTestAgent(instructions="演示", synthesize=synthesis,
+                                wrap_output=wrap_output, scheduler=scheduler)
+    agent.transcripts = asyncio.Queue()
+    try:
+        async with asyncio.timeout(5):
+            await session.start(agent=agent)
+            agent.transcripts.put_nowait("请查演示订单1001")
+            await started.wait()
+            expected = ""
+            if phase in {"prep", "completed_prep"}:
+                await preparing.wait()
+                if phase == "completed_prep":
+                    release.set()
+                    while not orders.history_before(2):
+                        await asyncio.sleep(0)
+            if phase not in {"fast", "before", "prompt_error", "prep", "completed_prep"}:
+                await output.flushed.wait()
+                elapsed = time.perf_counter() - submissions[0]
+                record_property("prompt_ms", elapsed * 1000)
+                assert 0.499 <= elapsed < 1
+                assert output.buffered[0].userdata[ORDER_AUDIO].phase == "prompt"
+                assert session.history.messages()[-1].role != "assistant"
+                if phase == "during":
+                    output.playback_position = 0.01
+                    expected = "好"
+                else:
+                    if phase == "slow":
+                        release.set()
+                        await stopped.wait()
+                        await asyncio.sleep(0.02)
+                        assert all(f.userdata.get(ORDER_AUDIO) is None for f in output.buffered[1:])
+                    output.finish()
+                    expected = prompt
+            if phase not in {"before", "during", "gap", "prep", "completed_prep"}:
+                if phase == "prompt_error":
+                    await preparing.wait()
+                release.set()
+                await output.flushed.wait()
+                assert output.buffered[0].userdata[ORDER_AUDIO].phase == "answer"
+                if phase == "answer":
+                    output.playback_position = 0.005 if recall else 0.01
+                    if not recall:
+                        expected += "这笔"
+                else:
+                    output.finish()
+                    expected += answer
+            if phase in {"before", "during", "gap", "answer", "prep", "completed_prep"}:
+                detected = time.perf_counter()
+                detector.active_stream.speech_detected(0.224)
+                await handles[0].wait_for_playout()
+                assert handles[0].interrupted
+                if phase in {"during", "answer"}:
+                    assert 0 <= output.cleared_at - detected <= 0.05
+                    record_property("clear_ms", (output.cleared_at - detected) * 1000)
+            await handles[0].wait_for_playout()
+            await stopped.wait()
+            assert len(submissions) == len(requests) == len(handles) == 1
+            for history in (session.history, agent.chat_ctx):
+                assert not any(isinstance(i, (llm.FunctionCall, llm.FunctionCallOutput)) for i in history.items)
+                spoken = [m.text_content for m in history.messages() if m.role == "assistant"]
+                assert spoken == ([expected] if expected else [])
+            assert "private prompt error" not in caplog.text
+            tool_logs = [m for m in caplog.messages if m.startswith("[Tool] turn=")]
+            assert tool_logs and all("call_id=test" in m for m in tool_logs)
+            if phase == "prompt_error":
+                assert "prompt_failed=RuntimeError" in caplog.text
+            if expected.endswith(answer):
+                assert "first_frame=answer" in caplog.text
+                assert transcript.text == expected
+            if phase in {"before", "prep", "completed_prep"}:
+                assert not transcript.text
+            if recall:
+                agent.transcripts.put_nowait("停一下。")
+                await output.flushed.wait()
+                if silent_stop:
+                    handles[-1].interrupt()
+                else:
+                    output.finish()
+                await handles[-1].wait_for_playout()
+                assert handles[-1].interrupted == silent_stop
+            agent.transcripts.put_nowait("刚才说到哪里了？" if recall else "换个话题")
+            await output.flushed.wait()
+            output.finish()
+            await handles[-1].wait_for_playout()
+            if recall:
+                assert len(requests) == 2 and len(submissions) == 1
+                wording = {
+                    "before": "刚才那句，我没法确认说到了哪里。",
+                    "during": "刚才我说到“好”这里。",
+                    "gap": "刚才我说到“我来核对一下”这里。" if silent_stop else "刚才我说到“好的，我帮您查一下”这里。",
+                    "answer": "刚才我说到“我来核对一下”这里。",
+                }[phase]
+                assert session.history.messages()[-1].text_content == wording
+                assert "action=recall" in caplog.text
+                return
+            assert [m.text_content for m in requests[1].messages() if m.role == "assistant"] == (
+                [expected] if expected else []
+            )
+            messages = to_chat_ctx(requests[1], None)
+            index = next(i for i, m in enumerate(messages) if m.get("content") == "请查演示订单1001")
+            call, result = messages[index + 1:index + 3]
+            assert call["role"] == "assistant" and result["role"] == "tool"
+            lookup_call, = call["tool_calls"]
+            assert lookup_call["id"] == result["tool_call_id"]
+            assert lookup_call["function"]["name"] == "lookup_order"
+            assert json.loads(lookup_call["function"]["arguments"]) == {"order_id": "1001"}
+            assert messages[index + 3]["content"] == (expected or "换个话题")
+            data = json.loads(result["content"])
+            if phase in {"during", "gap", "answer"}:
+                assert data.pop("playback_interrupted") is True
+            if phase in {"before", "during", "gap", "prep"}:
+                assert data == {"historical": True, "outcome": "cancelled"}
+            else:
+                assert data == {
+                    "historical": True, "outcome": "completed", "status": "shipped",
+                }
+    finally:
+        await scheduler.close()
+        await session.aclose()
+    assert scheduler.summary["turns"] == 2
+    assert scheduler.summary["main"]["requests"] == 2
+    assert not orders.history_before(3)
 
 
 async def test_early_final_and_late_tail_schedule_one_complete_turn(monkeypatch):

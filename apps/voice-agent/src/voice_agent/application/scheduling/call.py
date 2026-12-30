@@ -4,17 +4,22 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable, Mapping, Sequence
+from functools import cached_property
 
 from voice_agent.application.ports.analysis import Analyzer
 from voice_agent.application.scheduling.cache import AnalysisCache
 from voice_agent.application.scheduling.dag import DagRun
-from voice_agent.application.scheduling.events import CallEvent, RuntimeEvents
+from voice_agent.application.scheduling.events import CallEvent, OrderDecision, RuntimeEvents
 from voice_agent.application.scheduling.execution import ExecutionPool
 from voice_agent.application.scheduling.metrics import ScheduleMetrics, TokenUsage
+from voice_agent.application.scheduling.orders import OrderExecution, OrderQueries, OrderWait
 from voice_agent.application.scheduling.tool_batch import (
     BatchResult, WaitFirst, wait_first, wait_for_batch,
 )
 from voice_agent.domain.conversation.memory import Analysis, CallMemory, Message, Snapshot
+from voice_agent.domain.conversation.order import (
+    CLARIFY, NOT_QUERIED, confirmed_order, requests_demo_status,
+)
 from voice_agent.domain.scheduling.plan import EventKind, ExecutionPolicy, Plan
 
 logger = logging.getLogger(__name__)
@@ -69,7 +74,7 @@ class Reply:
 
     def __init__(
         self, plan: Plan, results: _TurnResults, run: DagRun, events: RuntimeEvents,
-        clock: Callable[[], float], wait: WaitFirst,
+        clock: Callable[[], float], wait: WaitFirst, orders: OrderQueries | None,
     ) -> None:
         self.snapshot = results.snapshot
         self._plan = plan
@@ -80,6 +85,9 @@ class Reply:
         self._wait = wait
         self._batch: BatchResult | None = None
         self._requested = False
+        self._orders = orders
+        self._lookup: OrderWait | None = None
+        self.order_rejection: str | None = None
 
     @property
     def batch(self) -> BatchResult | None:
@@ -118,14 +126,85 @@ class Reply:
         """只有可按需调用且本轮能满足前置条件的能力才对模型开放。"""
         return tuple(name for name in self._plan.tools if self._available(name))
 
-    async def request(self, names: Sequence[str]) -> list[Analysis | None]:
-        """按调用顺序对应工具结果，重复工具共享同一任务。None 表示分析不可用。"""
+    def _claim_batch(self) -> None:
         if self.finished:
             raise asyncio.CancelledError
         if self._requested:
             raise ValueError("Only one tool batch is allowed per reply")
-        started = self._clock()
         self._requested = True
+
+    @property
+    def call_id(self) -> str:
+        return self._events.call_id
+
+    @property
+    def orders_enabled(self) -> bool:
+        return self._orders is not None
+
+    @property
+    def order_history(self) -> tuple[OrderExecution, ...]:
+        return self._orders.history_before(self.snapshot.turn) if self._orders else ()
+
+    @cached_property
+    def _order_input(self) -> tuple[str | None, str]:
+        """仅依据本轮固定快照提取单号和证据类型，校验和日志共用。"""
+        text = self.snapshot.current.text
+        history = self.snapshot.history
+        following = bool(history and history[-1].role == "assistant"
+                         and history[-1].text in (CLARIFY, NOT_QUERIED))
+        number = confirmed_order(text, following_question=following)
+        if requests_demo_status(text):
+            return number, "explicit" if number else "unconfirmed"
+        if number is None:
+            return None, "none"
+        if following and confirmed_order(text) is None:
+            return number, "followup"
+        return number, "labeled"
+
+    @property
+    def order_evidence(self) -> str:
+        return self._order_input[1]
+
+    def record_order_decision(self, decision: OrderDecision) -> None:
+        if self.orders_enabled:
+            turn = self.snapshot.turn
+            self._events.publish("order_decision", turn, f"main-{turn}-{decision.phase}", decision=decision)
+
+    def unverified_order_answer(self) -> str | None:
+        if self._orders is None:
+            return None
+        number, evidence = self._order_input
+        if number is not None:
+            return NOT_QUERIED
+        if evidence == "unconfirmed":
+            return CLARIFY
+        return None
+
+    def lookup_order(self, ids: Sequence[str | None]) -> OrderWait | None:
+        """只接受与客户原话一致的参数。重复调用共享一次查询。"""
+        self._claim_batch()
+        expected, _ = self._order_input
+        if self._orders is None:
+            return None
+        if expected is None:
+            self.order_rejection = "unconfirmed_order"
+        elif not ids or any(
+            not isinstance(i, str) or len(i) != 4 or not i.isascii() or not i.isdigit() for i in ids
+        ):
+            self.order_rejection = "invalid_arguments"
+        elif any(i != expected for i in ids):
+            self.order_rejection = "order_mismatch"
+        if self.order_rejection:
+            return None
+        self._lookup = self._orders.submit(
+            self.snapshot.turn, [expected], call_id=self.call_id, message_id=self.snapshot.current.id,
+        )
+        return self._lookup
+
+    async def request(self, names: Sequence[str]) -> list[Analysis | None]:
+        """按调用顺序对应工具结果，重复工具共享同一任务。None 表示分析不可用。"""
+        self._claim_batch()
+        started = self._clock()
         allowed = self.tools
         selected = tuple(name for name in dict.fromkeys(names) if name in allowed)
         if not selected:
@@ -146,6 +225,8 @@ class Reply:
         return [by_name.get(name) for name in names]
 
     def _finish(self, *, interrupted: bool) -> None:
+        if self._lookup is not None:
+            self._lookup.cancel()
         self._results.finish(interrupted)
         if interrupted:
             self._run.cancel()
@@ -166,10 +247,12 @@ class CallScheduler:
         listeners: Mapping[str, Callable[[CallEvent], None]] | None = None,
         clock: Callable[[], float] = time.monotonic,
         wait: WaitFirst = wait_first,
+        orders: OrderQueries | None = None,
     ) -> None:
         self._call_id = call_id
         self._plan = plan
         self._analyze = analyze
+        self._orders = orders
         self._clock = clock
         self._wait = wait
         self._pool = ExecutionPool(plan, clock)
@@ -246,7 +329,7 @@ class CallScheduler:
             results.receive, on_submit=results.claim, pool=self._pool, cache=self._cache,
             metrics=self._metrics,
         )
-        reply = Reply(self._plan, results, run, self._events, self._clock, self._wait)
+        reply = Reply(self._plan, results, run, self._events, self._clock, self._wait, self._orders)
         self._runs.add(run)
         self._replies[message_id] = reply
         for name in automatic:
@@ -344,6 +427,8 @@ class CallScheduler:
         try:
             if self._timer:
                 await asyncio.gather(self._timer, return_exceptions=True)
+            if self._orders is not None:
+                await self._orders.close()
             try:
                 async with asyncio.timeout(2 * _HANGUP_GRACE_SECONDS):
                     await asyncio.gather(*(run.join(cancel_after=_HANGUP_GRACE_SECONDS) for run in self._runs))

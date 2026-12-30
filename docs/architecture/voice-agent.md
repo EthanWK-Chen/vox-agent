@@ -16,6 +16,7 @@ main → bootstrap ─┬→ interfaces/livekit → application、domain
 |---|---|---|
 | [启动会话](../../apps/voice-agent/src/voice_agent/application/session/start_session.py) | [Session](../../apps/voice-agent/src/voice_agent/application/ports/session.py) | [LiveKitSession](../../apps/voice-agent/src/voice_agent/infrastructure/livekit/session.py) |
 | [子任务执行](../../apps/voice-agent/src/voice_agent/application/scheduling/dag.py) | [Analyzer](../../apps/voice-agent/src/voice_agent/application/ports/analysis.py) | [子模型适配器](../../apps/voice-agent/src/voice_agent/infrastructure/analysis.py) |
+| [等待业务结果](../../apps/voice-agent/src/voice_agent/application/scheduling/orders.py) | [OrderLookup](../../apps/voice-agent/src/voice_agent/application/ports/orders.py) | [本地模拟查单](../../apps/voice-agent/src/voice_agent/infrastructure/demo_orders.py) |
 | [按段合成](../../apps/voice-agent/src/voice_agent/application/speech/synthesis.py) | [SegmentSynthesizer](../../apps/voice-agent/src/voice_agent/application/ports/synthesis.py) | [SegmentedTTS](../../apps/voice-agent/src/voice_agent/infrastructure/tts/segmented.py) |
 | [双向收发](../../apps/voice-agent/src/voice_agent/application/speech/synthesis.py) | [DuplexStream](../../apps/voice-agent/src/voice_agent/application/ports/synthesis.py) | [CosyVoiceStream](../../apps/voice-agent/src/voice_agent/infrastructure/tts/cosyvoice/stream.py) |
 
@@ -132,7 +133,7 @@ LiveKit 切换 Agent 时也会调用 `on_exit`。该回调仅清理当前 Agent 
 
 #### 策略控制器与主模型的分工
 
-策略控制器按 YAML 中的触发条件安排必做任务。主模型结合本轮对话，自行决定是否调用配置允许的按需工具。两个入口都将任务交给同一个 DAG 调度器。
+策略控制器按 YAML 中的触发条件安排必做任务。主模型结合本轮对话，自行决定是否调用配置允许的按需工具。两个入口都将分析任务交给同一个 DAG 调度器。[业务查询](#业务工具等待与播放)由本轮回复管理，单独计时。
 
 | 入口 | 判断依据 | 提交给 DAG 调度器的任务 |
 |---|---|---|
@@ -241,7 +242,7 @@ agents:
 
 **校验与生效。** Worker 启动时读取一次配置。装配层校验字段和注册标识，领域层校验依赖关系。校验通过后生成只读的事件绑定、工具列表和 DAG，每通电话独立创建任务表与上下文。修改配置后由加载新计划的 Worker 承接新通话，进行中的通话保持原计划。
 
-- 旧 YAML 无需补字段即可加载。缺省时按[规约](../specs/voice-agent.md#按需等待与提示词降级)应用等待和执行时限、通用备用提示和缓存容量。缓存默认关闭。兼容配置建议以 `required: false`、`execution_policy: parallel` 保留原有触发和独立执行方式。总开关关闭仍走原语音管道。
+- 旧 YAML 无需补字段即可加载。缺省时按[规约](../specs/voice-agent.md#按需等待与提示词降级)应用等待和执行时限、通用备用提示和缓存容量。缓存默认关闭。兼容配置建议以 `required: false`、`execution_policy: parallel` 保留原有触发和独立执行方式。分析总开关和本地演示开关相互独立。
 - 等待时限必须为 300–500 的整数。执行时限、并发数和容量须为正整数，TTL 为非负整数。布尔值不能充当整数。拒绝未知策略、空白提示和类型错误。启用缓存须提供非空、无重复、该角色允许且包含必要字段的 `key_fields`。
 - [Worker](../../apps/voice-agent/src/voice_agent/bootstrap/worker.py) 预热时随规则传递可序列化的全局策略，避免子进程重建 `Plan` 时丢失配置。每通电话各自创建执行名额、队列、缓存和计数器，客户端和密钥仍在进程内装配。
 - 拒绝重复键、未知字段、未注册能力、无效模型别名、不支持的结果范围、非法事件或周期。错误应指明配置路径，例如 `agents.communication_state.triggers[0].every_turns`。
@@ -342,7 +343,8 @@ agents:
 | 主模型的选择 | 本轮如何回复 | 主模型请求次数 |
 |---|---|---|
 | 直接回答 | 回复文本立即流式送入语音管道，独立的后台分析继续执行 | 1 |
-| 正常或部分结果续答 | 首次请求给出一批工具调用。批次结算后，关闭工具并使用可用结果续答 | 2 |
+| 模拟查单 | 首次请求选择演示工具。应用按查询状态选用固定模板，提示和结论归属同一轮 | 1 |
+| 正常或部分分析结果续答 | 首次请求给出一批分析工具调用。批次结算后，关闭工具并使用可用结果续答 | 2 |
 | 提示词降级 | 同一次续答请求加入通用和相关角色的备用提示，仍关闭所有工具 | 2 |
 
 **提示词降级。** [`Reply.backup_prompts`](../../apps/voice-agent/src/voice_agent/application/scheduling/call.py) 从已结算的批次选取提示。正常续答返回空元组。降级时先取通用 `fallback.backup_prompt`，再按工具请求顺序取触发降级的角色提示，同一角色只取一次。没有专属提示时沿用通用提示。
@@ -361,9 +363,33 @@ agents:
 
 接入层在请求副本内处理分析工具及返回值，仅将回复文本交给语音管道，避免把内部调用写入会话历史。要求模型在工具调用和直接回答之间选择。首个有效片段含工具调用时只收集工具，忽略同批文本。若已开始流式播报直接回答，则忽略之后出现的工具请求，避免重复播报。
 
+#### 业务工具等待与播放
+
+[业务工具规则](../specs/voice-agent.md#业务工具的异步垫词)与[分析批次结算](#批次结算与后台执行)共用客户轮次和取消信号，分别维护截止时间。分析超时后仍可依靠客户原话澄清，查单只有拿到有效结果才能报告订单状态。延长分析批次会拖慢普通对话，沿用分析截止时间又会在提示刚触发时放弃查询。
+
+**授权和分发。** `bootstrap` 仅在本地演示显式启用时注入模拟查询适配器。接入层为主模型声明带单号参数的 `lookup_order`，将工具调用交给应用层校验。分析工具继续只接受空参数。按工具名与已核实参数去重，重复调用共享结果。首版只开放模拟查单这一种业务工具。为避免固定模板与分析续答各发声一次，混选时在提交前排除查单，按调用 ID 标记未执行，沿用分析批次和一次续答。自动任务沿用原生命周期。
+
+**主模型读取历史查询。** 通话级 `OrderQueries` 按[执行历史规则](../specs/voice-agent.md#业务工具的异步垫词)保存来源轮次、客户消息 ID 和查询结果。查询在提示合成期间也能结算。打断只取消未结算的查询，挂断时清空记录。接入层在主请求副本中按客户消息 ID 插入 `FunctionCall` 与 `FunctionCallOutput`，为每次去重后的执行生成一对匹配的调用 ID，单独保留已播助手消息。本轮分析续答沿用该副本。调度快照仍取自原始对话，工具记录不挤占历史条数，也不触发工具重放。
+
+**等待和取消。** 应用层通过异步端口取得受限的查询状态。领域规则选择对应模板，禁止把适配器原文、异常或模型自行提供的状态直接播出。普通模型文本仍经原有回复检查，演示授权不放宽真实业务限制。查询不使用分析 KV，也不转为跨轮任务。
+
+1. 本轮 `Reply` 持有查询和计时任务。应用层以同一单调时钟记录提交、提示到期、查询截止和结果校验完成时刻。等待最早的完成或到期事件，排队、合成和播放均不重置时限。
+2. 唤醒后先检查挂断和轮次失效，再核对已校验的结果与截止时间，最后才判断是否触发提示。同轮所有必要查询共用一次提示机会。检查仍在等待和标记已触发之间不挂起。已触发的提示不因结果返回撤回。
+3. 结果就绪即准备模板。提示播放完成不能单独结束 `Reply` 或确认分析缓存。只在整轮正常结束时确认播放。有效插话、轮次被替换或挂断时先撤销旧轮输出资格，立即停播，再异步取消并回收计时、查询和合成。迟到回调写入前复核轮次，关闭流程可重复调用。
+
+**单轮音频。** [回复接入层](../../apps/voice-agent/src/voice_agent/interfaces/livekit/scheduled_reply.py)在同一个 `SpeechHandle` 下用 `agents.FlushSentinel` 分隔提示与结论。LiveKit 1.9.1 可在第一段播放时合成后一段，按序送往同一出口。每段分别计算[播放回滚](#从时间戳恢复原文)，中间静默不计入已播时长，最后合并成一条助手历史。不要在当前回复内排入另一条播报并等待它结束。
+
+**追问打断位置。** 百炼消息转换只保留助手正文，省略 LiveKit 的 `interrupted` 属性。接入层按来源消息核对查单与紧随其后的助手消息，在临时请求中保留播放中断标记。对[明确的位置追问](../specs/voice-agent.md#业务工具的异步垫词)，只引用最近一次可核实的已播文字，作为新轮回复交给常规语音管道，不请求主模型、不恢复旧任务。查询是否完成与用户听到哪里分别判断。
+
+**提示失败隔离。** SDK 的分段合成报错可能取消整个回复。[语音节点](../../apps/voice-agent/src/voice_agent/interfaces/livekit/speech_agent.py)在触发后先用当前音色合成一个短句，限时 1.5 秒。准备成功才提交提示文本。通过同轮回调共享的 `ModelSettings` 实例匹配暂存帧，第一次 TTS 回调取走并交付，结论仍走流式合成。缓冲完整提示会增加提示首音等待，可防止提示合成失败时字幕和历史多出未播的一句。升级 SDK 时用[会话测试](../../apps/voice-agent/tests/integration/test_speech_agent.py)复核两段的回调关联、播放顺序和截断历史。
+
+**模型决策观测。** 演示开启时，接入层在过滤回复前统计主模型流，区分首次选择与分析续答。应用层提供实际单号校验结果，沿用有界运行事件队列投递 `order_decision`。只有固定分类、计数与关联标识可以进入事件，基础设施在线程中写出 `[OrderDecision]`。模型请求中断与已提交查询取消分开记录。未开启演示时不采集草稿特征。
+
+**观测。** 从提交到提示触发、工具结算分别计时。从用户语音结束到提示首帧、结论首帧分别记录 Worker 出口耗时，未触发或未出帧时注明原因。浏览器另测首音及提示结束到结论开始的静默。按轮记录触发、跳过、失败、取消和超时，不记录单号、话术或结果正文。见[验收场景](../specs/voice-agent.md#业务工具与垫词验收)。
+
 #### 轮次确认与流式回复
 
-本仓库锁定的 LiveKit Agents 1.9.1 默认允许主模型在客户轮次确认前开始生成。为遵守[回复启动时机](../specs/voice-agent.md#回复启动时机)，启用混合调度时由[语音管道装配](../../apps/voice-agent/src/voice_agent/bootstrap/pipeline.py)将 `turn_handling.preemptive_generation.enabled` 设为 `false`，保留流式识别、回复和合成。关闭混合调度时沿用原管道设置。
+本仓库锁定的 LiveKit Agents 1.9.1 默认允许主模型在客户轮次确认前开始生成。为遵守[回复启动时机](../specs/voice-agent.md#回复启动时机)，启用混合调度或查单演示时由[语音管道装配](../../apps/voice-agent/src/voice_agent/bootstrap/pipeline.py)将 `turn_handling.preemptive_generation.enabled` 设为 `false`，保留流式识别、回复和合成。仅开查单演示时使用空分析计划。两项均关闭时沿用原管道设置。
 
 例如客户在同一轮说“预算 100 元……改成 150 元”。确认本轮结束后只登记一次发言，主模型与需求分析都能读到改口后的完整定稿。主模型直接回答时无需等待需求分析。
 

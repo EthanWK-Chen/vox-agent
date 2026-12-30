@@ -15,6 +15,18 @@ from livekit.plugins import aliyun
 
 from voice_agent.bootstrap import pipeline, providers, worker
 from voice_agent.bootstrap.scheduling import load_schedule
+from voice_agent.domain.conversation.order import OrderStatus
+
+
+async def test_real_demo_timeout_while_prompt_has_no_consumer():
+    orders = worker.OrderQueries(worker.demo_order_lookup)
+    try:
+        async with asyncio.timeout(6):
+            item = orders.submit(1, ["1004"])
+            assert await item.result == {"1004": OrderStatus.UNAVAILABLE}
+            assert item.prompt.result() == worker.PROMPTS[0]
+    finally:
+        await orders.close()
 
 
 @pytest.fixture
@@ -83,6 +95,7 @@ async def test_dashscope_allows_a_batch_only_for_multiple_automatic_tools(empty_
 
 
 def test_prewarm_transfers_fixed_plan_without_keys(monkeypatch, tmp_path):
+    monkeypatch.delenv("VOICE_AGENT_DEMO_ORDER_LOOKUP", raising=False)
     local = tmp_path / "config.yaml"
     example = Path(__file__).resolve().parents[2] / "scheduling.example.yaml"
     data = yaml.safe_load(example.read_text(encoding="utf-8"))
@@ -127,6 +140,44 @@ def test_startup_rejects_missing_keys_and_bad_config(monkeypatch, tmp_path):
         worker.build_worker_options()
 
 
+@pytest.mark.parametrize("with_analysis", [True, False])
+def test_demo_order_opt_in_reaches_prewarm_with_or_without_analysis(monkeypatch, with_analysis, caplog):
+    caplog.set_level(logging.INFO, logger=worker.__name__)
+    monkeypatch.delenv("VOICE_AGENT_SCHEDULE_PATH", raising=False)
+    monkeypatch.delenv("VOICE_AGENT_DEMO_ORDER_LOOKUP", raising=False)
+    monkeypatch.setattr(worker, "load_vad", lambda: None)
+    assert worker.build_worker_options().prewarm_fnc is worker.prewarm
+    if with_analysis:
+        monkeypatch.setenv("VOICE_AGENT_SCHEDULE_PATH", "scheduling.example.yaml")
+        monkeypatch.setenv("DASHSCOPE_API_KEY", "test")
+    monkeypatch.setenv("VOICE_AGENT_DEMO_ORDER_LOOKUP", "true")
+    monkeypatch.setenv("VOICE_AGENT_DEMO_ORDER_PROMPTS", " 稍等。|稍等。|正在核对。")
+    setup = pickle.loads(pickle.dumps(worker.build_worker_options().prewarm_fnc))
+    assert "[OrderDemo] enabled=true" in caplog.text
+    assert "正在核对" not in caplog.text
+    caplog.clear()
+    monkeypatch.setenv("VOICE_AGENT_DEMO_ORDER_LOOKUP", "false")
+    proc = SimpleNamespace(userdata={})
+    setup(proc)
+    assert proc.userdata["order_prompts"] == ("稍等。", "正在核对。")
+    assert bool(proc.userdata["schedule"][0].tools) == with_analysis
+    other = SimpleNamespace(userdata={})
+    worker.build_worker_options().prewarm_fnc(other)
+    assert "[OrderDemo] enabled=false" in caplog.text
+    assert "order_prompts" not in other.userdata
+
+
+@pytest.mark.parametrize("flag, phrases", [
+    ("sometimes", ""), ("true", " |稍等"), ("true", "。"), ("true", "字" * 33)
+])
+def test_invalid_demo_settings_fail_before_accepting_a_call(monkeypatch, flag, phrases):
+    monkeypatch.delenv("VOICE_AGENT_SCHEDULE_PATH", raising=False)
+    monkeypatch.setenv("VOICE_AGENT_DEMO_ORDER_LOOKUP", flag)
+    monkeypatch.setenv("VOICE_AGENT_DEMO_ORDER_PROMPTS", phrases)
+    with pytest.raises(ValueError, match="VOICE_AGENT_DEMO_ORDER"):
+        worker.build_worker_options()
+
+
 @pytest.mark.parametrize("scheduling", [True, False])
 async def test_preemptive_generation_switch_only_applies_when_enabled(monkeypatch, scheduling):
     for name in ("load_vad", "build_stt", "build_llm", "build_tts"):
@@ -138,7 +189,7 @@ async def test_preemptive_generation_switch_only_applies_when_enabled(monkeypatc
 
 
 @pytest.mark.parametrize("scenario", [
-    "ready", "waiting", "failed", "console", "early_close", "summary_error", "blocked_io",
+    "ready", "waiting", "failed", "console", "early_close", "summary_error", "blocked_io", "demo",
 ])
 async def test_worker_lifecycle_shares_one_cleanup(monkeypatch, scenario, caplog):
     caplog.set_level(logging.INFO)
@@ -163,6 +214,8 @@ async def test_worker_lifecycle_shares_one_cleanup(monkeypatch, scenario, caplog
     ctx.wait_for_participant = AsyncMock(side_effect=participant)
     config = load_schedule("scheduling.example.yaml")
     ctx.proc = SimpleNamespace(userdata={"schedule": (config.plan, {})})
+    if scenario == "demo":
+        ctx.proc.userdata = {"schedule": (worker.Plan({}), {}), "order_prompts": ("请稍等。",)}
     session = MagicMock()
     callbacks = {}
     session.on.side_effect = lambda name, listener: callbacks.update({name: listener})
@@ -217,6 +270,12 @@ async def test_worker_lifecycle_shares_one_cleanup(monkeypatch, scenario, caplog
         assert create.call_args.kwargs["scheduling"]
         shutdown = ctx.add_shutdown_callback.call_args.args[0]
         try:
+            if scenario == "demo":
+                scheduler, = schedulers
+                reply = scheduler.begin("first", "查演示订单1004")
+                item = reply.lookup_order(["1004"])
+                assert await item.prompt == "请稍等。"
+                assert not item.result.done()
             if scenario == "blocked_io":
                 scheduler, = schedulers
                 scheduler.begin("first", "合成样本")
@@ -225,6 +284,9 @@ async def test_worker_lifecycle_shares_one_cleanup(monkeypatch, scenario, caplog
                 await asyncio.sleep(0)
             callbacks["close"](None)
             await asyncio.gather(shutdown(), shutdown())
+            if scenario == "demo":
+                assert item.result.cancelled() and reply.finished
+                assert "1004" not in caplog.text
             if scenario == "blocked_io":
                 await exited.wait()
                 assert "cleanup_timeout" in caplog.text
@@ -242,7 +304,8 @@ async def test_worker_lifecycle_shares_one_cleanup(monkeypatch, scenario, caplog
         line, = [line for line in caplog.messages if line.startswith(prefix)]
         summary = json.loads(line.removeprefix(prefix))
         assert summary["call_id"] == "job"
-        assert summary["turns"] == summary["executions"] == int(scenario == "blocked_io")
+        assert summary["turns"] == int(scenario in {"blocked_io", "demo"})
+        assert summary["executions"] == int(scenario == "blocked_io")
         if scenario == "blocked_io":
             assert summary["cancelled"] == 1 and summary["failed"] == 0
         assert summary["cache_hit_rate"] is None
@@ -251,7 +314,7 @@ async def test_worker_lifecycle_shares_one_cleanup(monkeypatch, scenario, caplog
         assert not events
         session.say.assert_not_called()
     else:
-        middle = ["user_turn"] if scenario == "blocked_io" else []
+        middle = ["user_turn"] if scenario in {"blocked_io", "demo"} else []
         assert [event.kind.value for event in events] == ["connected", *middle, "hangup"]
         session.say.assert_called_once()
     if scenario == "console":

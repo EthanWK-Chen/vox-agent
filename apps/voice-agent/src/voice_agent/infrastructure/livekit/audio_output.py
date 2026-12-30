@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import logging
+import time
 import unicodedata
 
 from livekit import rtc
 from livekit.agents.voice import io
 
+from voice_agent.application.ports.orders import ORDER_AUDIO, OrderAudio
 from voice_agent.domain.conversation.rollback import confirmed_history
 from voice_agent.domain.speech.playback import SynthesisSegment
 
@@ -37,6 +39,12 @@ class PlaybackAudioOutput(io.AudioOutput):
     async def capture_frame(self, frame: rtc.AudioFrame) -> None:
         await self._downstream.capture_frame(frame)
         await super().capture_frame(frame)
+        marker = frame.userdata.get(ORDER_AUDIO)
+        if isinstance(marker, OrderAudio):
+            elapsed = (f"{(time.time() - marker.speech_ended_at) * 1000:.1f}"
+                       if marker.speech_ended_at is not None else "n/a")
+            logger.info("[Tool] turn=%d first_frame=%s response_ms=%s call_id=%s",
+                        marker.turn, marker.phase, elapsed, marker.call_id)
         segment = frame.userdata.get(PLAYBACK_SEGMENT)
         if isinstance(segment, SynthesisSegment) and (
             not self._segments or self._segments[-1][1] is not segment

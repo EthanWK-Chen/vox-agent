@@ -3,7 +3,7 @@
 import asyncio
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 from voice_agent.domain.scheduling.plan import EventKind
@@ -20,10 +20,29 @@ class CallEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class OrderDecision:
+    """一次主模型请求的诊断摘要。只传递固定分类和计数。"""
+
+    phase: str
+    evidence: str
+    repeated: bool
+    offered: tuple[str, ...]
+    response: str
+    tools: tuple[str, ...]
+    calls: int
+    ignored: int
+    action: str
+    reason: str
+    fallback: str
+    text_chars: int
+    draft_signals: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class RuntimeEvent:
     call_id: str
     kind: Literal[
-        "speech_interrupted", "agent_started", "agent_completed", "agent_failed",
+        "speech_interrupted", "order_decision", "agent_started", "agent_completed", "agent_failed",
         "agent_rejected", "agent_cancelled", "agent_execution_timeout",
         "agent_timeout", "agent_fallback",
         "cache_hit", "cache_miss", "cache_evicted", "cache_bypassed",
@@ -41,6 +60,7 @@ class RuntimeEvent:
     lookup_us: int | None = None
     batch_id: str | None = None
     required: bool | None = None
+    decision: OrderDecision | None = field(default=None, repr=False)
 
 
 Observer = Callable[[RuntimeEvent], Awaitable[None]]

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 import json
 import logging
 import time
@@ -18,8 +18,17 @@ logger = logging.getLogger(__name__)
 
 
 async def log_runtime_event(event: RuntimeEvent) -> None:
-    """调度通知只含标识、耗时、用量和错误类型。"""
+    """调度通知不携带对话原文或模型参数。"""
+    if event.decision is not None:
+        await asyncio.to_thread(_log_order_decision, event)
+        return
     await asyncio.to_thread(logger.info, "[Schedule] %s", event)
+
+
+def _log_order_decision(event: RuntimeEvent) -> None:
+    assert event.decision is not None
+    data = {"call_id": event.call_id, "turn": event.turn, **asdict(event.decision)}
+    logger.info("[OrderDecision] %s", json.dumps(data, separators=(",", ":")))
 
 
 def log_schedule_summary(summary: dict) -> None:

@@ -9,8 +9,10 @@ import pytest
 
 from voice_agent.application.ports.analysis import Result
 from voice_agent.application.scheduling.call import CallScheduler
+from voice_agent.application.scheduling.orders import OrderQueries
 from voice_agent.bootstrap.scheduling import load_schedule
 from voice_agent.domain.conversation.memory import CommunicationState, Intent, Needs
+from voice_agent.domain.conversation.order import CLARIFY, LOOKUP, NOT_QUERIED, OrderStatus, order_answer
 from voice_agent.domain.scheduling.plan import EventKind, Plan, Rule, SchedulePolicy, Trigger
 from voice_agent.interfaces.livekit.scheduled_reply import ScheduledReplies
 
@@ -38,6 +40,135 @@ def tool_batch():
         llm.FunctionToolCall(name="intent", call_id="first", arguments="{}"),
         llm.FunctionToolCall(name="communication_state", call_id="second", arguments="{}"),
     ]))
+
+
+def order_chunk(arguments, *, mixed=False):
+    calls = [llm.FunctionToolCall(name=LOOKUP, call_id="order", arguments=arguments)]
+    if mixed:
+        calls.extend(tool_batch().delta.tool_calls)
+    return llm.ChatChunk(id="order", delta=llm.ChoiceDelta(tool_calls=calls, content="内部说明"))
+
+
+@pytest.mark.parametrize("arguments", [
+    "{}", "[]", "null", "broken", '{"order_id":1001}', '{"order_id":"1002"}',
+    '{"order_id":"1002","order_id":"1001"}', '{"order_id":"1001","status":"shipped"}',
+])
+async def test_order_parameters_require_exact_evidence(arguments):
+    lookup = AsyncMock()
+    scheduler = CallScheduler("test", Plan({}), AsyncMock(), orders=OrderQueries(lookup))
+    replies, ctx, _ = begin(scheduler, utterance="请查演示订单1001")
+
+    async def stream(context, tools, settings):
+        yield order_chunk(arguments)
+        yield "已发货。"
+
+    try:
+        assert [part async for part in replies.generate(ctx, stream)] == [CLARIFY]
+        lookup.assert_not_awaited()
+    finally:
+        await scheduler.close()
+
+
+@pytest.mark.parametrize("utterance, selected, expected", [
+    ("请查一下演示订单。1002。", "1002", order_answer(OrderStatus.PACKING)),
+    ("请查一下演示订单。1002。", "1003", CLARIFY),
+    ("请查一下演示订单。10。02。", "1002", CLARIFY),
+])
+async def test_order_asr_pause_preserves_transcript_and_checks_tool_argument(utterance, selected, expected):
+    lookup = AsyncMock(return_value=OrderStatus.PACKING)
+    scheduler = CallScheduler("test", Plan({}), AsyncMock(), orders=OrderQueries(lookup))
+    replies, ctx, _ = begin(scheduler, utterance=utterance)
+
+    async def stream(context, tools, settings):
+        assert context.items[-1].text_content == utterance
+        yield order_chunk(f'{{"order_id":"{selected}"}}')
+
+    try:
+        assert [part async for part in replies.generate(ctx, stream)] == [expected]
+        if expected == CLARIFY:
+            lookup.assert_not_awaited()
+        else:
+            lookup.assert_awaited_once_with("1002")
+    finally:
+        await scheduler.close()
+
+
+async def test_mixed_call_keeps_analysis_ids_and_never_queries_orders():
+    lookup = AsyncMock()
+    requests = []
+
+    async def analyze(name, *_):
+        return Result(Intent((), True) if name == "intent" else CommunicationState(None))
+
+    scheduler = CallScheduler("test", load_schedule("scheduling.example.yaml").plan,
+                              analyze, orders=OrderQueries(lookup))
+    replies, ctx, _ = begin(scheduler, utterance="请查演示订单1001")
+
+    async def stream(context, tools, settings):
+        requests.append(context)
+        if tools:
+            yield order_chunk('{"order_id":"1001"}', mixed=True)
+        else:
+            yield "这笔演示订单已发货。"
+
+    try:
+        answer = "".join([part async for part in replies.generate(ctx, stream)])
+        assert "尚未查询" in answer
+        lookup.assert_not_awaited()
+        assert len(requests) == 2
+        outputs = [item for item in requests[-1].items if isinstance(item, llm.FunctionCallOutput)]
+        assert [item.call_id for item in outputs] == ["order", "first", "second"]
+        assert outputs[0].is_error and "未执行" in outputs[0].output
+        assert not any(item.is_error for item in outputs[1:])
+    finally:
+        await scheduler.close()
+
+
+async def test_demo_can_finish_without_waiting_for_automatic_needs():
+    started = asyncio.Event()
+
+    async def analyze(*_):
+        started.set()
+        await asyncio.Future()
+
+    async def lookup(key):
+        await started.wait()
+        return OrderStatus.NOT_FOUND
+
+    scheduler = CallScheduler("test", load_schedule("scheduling.example.yaml").plan,
+                              analyze, orders=OrderQueries(lookup))
+    replies, ctx, handle = begin(scheduler, utterance="请查演示订单9001")
+
+    async def stream(context, tools, settings):
+        yield order_chunk('{"order_id":"9001"}')
+
+    try:
+        async with asyncio.timeout(1):
+            assert [x async for x in replies.generate(ctx, stream)] == [order_answer(OrderStatus.NOT_FOUND)]
+            handle.add_done_callback.call_args.args[0](handle)
+    finally:
+        await scheduler.close()
+    assert scheduler.summary["batches"] == scheduler.summary["direct_answers"] == 0
+    assert scheduler.summary["main"]["requests"] == scheduler.summary["sub"]["requests"] == 1
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("帮我查一下演示订单", CLARIFY), ("查演示订单1001", NOT_QUERIED)
+])
+async def test_tool_free_draft_cannot_claim_a_query_result(text, expected):
+    lookup = AsyncMock()
+    scheduler = CallScheduler("test", Plan({}), AsyncMock(), orders=OrderQueries(lookup))
+    replies, ctx, _ = begin(scheduler, utterance=text)
+
+    async def stream(context, tools, settings):
+        for chunk in ("好的，", "这笔演示订单", "已发货。"):
+            yield chunk
+
+    try:
+        assert [part async for part in replies.generate(ctx, stream)] == [expected]
+        lookup.assert_not_awaited()
+    finally:
+        await scheduler.close()
 
 
 async def test_streamed_private_request_is_never_delivered_to_speech():
